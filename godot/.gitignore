@@ -1,0 +1,9 @@
+# Godot 4 caches and build output
+.godot/
+.import/
+*.translation
+export/
+export_presets.cfg.bak
+*.tmp
+# rendered clips
+renders/

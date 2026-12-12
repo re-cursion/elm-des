@@ -1108,7 +1108,7 @@ project cam { x, y, z } =
 
         -- 2. isometric project (fixed tilt)
         sx = (xr - zr) * cos cam.tiltAngle * cam.scale
-        sy = (-(xr + zr) * sin cam.tiltAngle + y) * cam.scale
+        sy = (-(xr + zr) * sin cam.tiltAngle - y) * cam.scale
     in
     ( cam.origin |> Tuple.first  |> (+) sx
     , cam.origin |> Tuple.second |> (+) sy
@@ -1607,20 +1607,29 @@ Theming is purely cosmetic — the engine does not change.
 - [x] Camera drag controls: horizontal drag → `spinAngle`, vertical drag → `tiltAngle`, scroll → `scale`
       (`DragStart/DragMove/DragEnd/WheelZoom`, global mouse subs while dragging, `preventDefaultOn "wheel"`)
 - [x] `z` and `h` fields read by iso renderer; 2D renderer ignores them
-- [~] Jobs animate along `Path3D` edges: dots project through the camera, rise to `y=1.2` in
-      transit / settle to `y=0.6` at rest, and cast a soft floor shadow ellipse. They follow the
-      2D waypoint path projected into 3D — not yet sampled along the actual `Path3D` arc geometry.
+- [x] Jobs animate along edges: dots project through the camera, cast a soft floor shadow ellipse,
+      and use differentiated flight heights (`transitY`): queue-endpoint legs skim at `q.h / 2`;
+      node-to-node legs arc to `arcY`. Ships in queue slots park at tube centre Y. Edge lines and
+      ship paths agree (both straight for queue legs, arc for node legs). Original "sample along
+      Path3D arc geometry" approach was superseded by the per-segment height rule, which is simpler
+      and visually cleaner.
 - [x] Queue job cubes arranged in a row along the platform's x-axis (individual priority-coloured
       cubes, not slot circles); centred per 0.4-wide cell under the center convention. Each
       capacity slot also renders a recessed dark **socket** (`slotSockets`), so empty capacity is
       visible at a glance (a "3/6 full" buffer reads without the label) — informed by Simul8's
       queue-visualisation conventions (configurable item gap; gauge fill at a glance). Filled
       slots seat a bright cube on top of the socket.
-- [~] `expanse` isometric theme: **colour skin + starfield + themed objects done.** Theme-aware
-      node/queue/floor/socket colours; parallax starfield; paneled deck tiles. Jobs render as proper
-      **ships** (`shipMarker`: hull + swept wings + cockpit + pulsing SMIL engine) that bank to their
-      travel heading and **pull up to a berth port** when docked (`nearestDock` offsets them to the
-      dock's −x approach face and noses them in). Nodes get **station dressing** (`expanseDecor`):
+- [~] `expanse` isometric theme: **fully vector-based; all structural features done.**
+      Transparent tube queues; ships pile up in slots; flight height matches tube level for queue
+      legs and arcs for node legs; ships and mini-ships scale with zoom; sphere activity bubbles;
+      per-priority hull silhouettes; per-node station dressing (hex bay, tripod TC, gate arches);
+      utilisation bars, drop flashes, capacity-pressure overlay, welding sparks, bosmang alert
+      banner, HUD legend. **Still pending (needs binary assets):** raster hex-panel floor texture,
+      8-direction ship sprite sheet (32 frames), station background image, worker billboards.
+      Jobs render as proper **ships** (`shipMarker`: hull + swept wings + cockpit + pulsing SMIL
+      engine) that bank to their travel heading and **pull up to a berth port** when docked
+      (`nearestDock` offsets them to the dock's −x approach face and noses them in). Nodes get
+      **station dressing** (`expanseDecor`):
       docks gain docking-clamp arms + a guidance light, Traffic Control a beacon antenna, and
       Arrivals/Departure become jump-gate arches. The all-hands banner pulses (`smilPulse`). Still
       pending (needs binary assets): raster hex-panel floor texture, 8-direction ship sprite sheet
@@ -1657,9 +1666,65 @@ all four walls depth-sorted + top. `renderFlatTile` matches. Node/queue labels d
   smoother curve.)
 - [x] Node utilisation bar is now a left-anchored gauge: the fill grows rightward from the node's
   left edge (`pos.x - nodeW/2`), reading as a 0→100% bar rather than a centre-anchored slab.
-- Job dots still follow projected 2D waypoints, not the curved `Path3D` arc; sampling the arc
-  (now that `arcSamples` exists) would make transit motion match the drawn connector. Needs the
-  job-animation pipeline in `Des.Scenario` to track which edge a job is on + its progress.
+- [x] Job transit now follows the quadratic Bézier arc height: `JobAnim` tracks `segYFrom`,
+  `segYTo`, `segDist` per segment; `jobPositions` computes arc progress `t` and lifts the ship
+  to `max(segYFrom, segYTo) + 0.2` at the midpoint, matching the drawn connector arc. Waypoints
+  are now 3-tuples `(pixelX, pixelZ, worldY)`.
+- [x] Shadow dot now projects from `baseX/baseZ` (the ship's true ground position) rather than
+  `renderPos` (which is dock-snapped); shadow no longer drifts when a ship enters a berth.
+- [x] Thruster exhaust trail: 3 fading dots behind ships in open transit (expanse
+  theme only, suppressed on dock approach); dots scale with `priorityScale`, colored
+  cyan (normal) or orange-red (critical) to match the engine glow.
+- [x] Welding sparks on busy dock nodes (expanse theme): 5 SMIL-animated amber dots
+  scattered above the node surface with prime-ish independent pulse durations (0.5–0.9 s)
+  so they flicker asynchronously, making "ship being serviced" unmistakable at a glance.
+- [x] In-transit approach vectors (expanse theme): faint dashed priority-coloured line from
+  each ship to its next waypoint while in open transit, making the dispatcher's routing
+  decision visually clear before the ship arrives. Suppressed when docked or trivially close.
+- [x] Queue drop flash (expanse + plain): when a `JobDropped` event fires, the queue platform
+  shows a red overlay that fades from 55% → 0% opacity over 0.6 s. Detected from `newEventsChron`
+  in the `Tick` handler; `dropFlash : Dict Int Float` decays each frame in the model.
+- [x] Per-priority hull shapes: each priority gets a distinct ship silhouette — Critical: swept-wing
+  warship with 3-engine stern cluster; High: wide medivac body with twin engines; Normal: reference
+  hauler (unchanged); Low: stubby shuttle with single centre engine. Ships now read by outline alone.
+- [x] Queue capacity-pressure overlay: amber tint at ≥75% full, red at 100%, fading in linearly
+  over the 75–100% range. Purely renderer-side from current queue state; sits below ships and above
+  the drop flash so both signals are readable at once.
+- [x] Gate-arch arrival/departure flash: `nodeFlash : Dict Int Float` in model; teal ring on
+  Arrivals gate when a ship spawns (`JobArrived` at source), purple ring on Departure gate when
+  one clears (`JobArrived` at sink). 0.5 s decay, 28 px screen-space stroke ring.
+- [x] Ship size now encodes priority: `priorityScale` maps Low→0.82×, Normal→1.0×,
+  High→1.18×, Critical→1.38×. `shipMarker` refactored to relative coords + a
+  `translate + rotate + scale` transform; shadow ellipse rx/ry scale to match.
+- [x] Expanse queue platforms now have hex-panel deck plating: an SVG `<pattern>` (`hex-queue`,
+  pointy-top hexagons s=5, `patternUnits=userSpaceOnUse`) is injected via `hexQueueDefs` and
+  referenced as `topColour` on the platform box, so the top face shows the texture without
+  any extra scene objects or z-fighting.
+- [x] Major iso visual redesign — invisible node boxes + station structures: all non-Interrupt
+  node box faces set to `fill="none" stroke="none"` so only the theme decor is visible.
+  Worker dock nodes: hex bay (5 of 6 pillars, approach gap at −x, hexFloorRing, hexRim, guidance
+  light). Dispatcher: tripod legs + amber hex ring + compact head + mast + beacon. Source/Sink:
+  hex ground ring + gate arch pylons. Queue: transparent rgba tube (8 `Path3D` wireframe edges)
+  with mini ship SVGs inside at slot positions. Edges: curved arcs for node→queue / queue→node,
+  straight for node→node.
+- [x] Sphere activity rings: `sphereBubble` helper layers outer glow + interior tint + rim ring +
+  inner ring + specular dot + glare streak; used for both `preemptRings` and `nodeGlows` so
+  active nodes pulse with a translucent sphere instead of a flat ring.
+- [x] Ships pile up in queue slots: `queueSlots : Dict Int { slotX, tubeY, tubeZ }` pre-computed
+  each frame by grouping non-transit jobs at each queue position and sorting by job ID; each ship
+  snaps to `leftEdge + (slot + 0.5) × 0.4` in X and `q.h / 2` in Y (tube centre); ground shadow
+  suppressed inside the tube; ships face downstream (toward +X).
+- [x] Flight height differentiates queue vs. node transit: `transitY` checks both `job.x/y` and
+  `job.tx/ty` against queue positions; if either endpoint is a queue the ship skims at `q.h / 2`
+  (inside the tube) instead of the high `arcY` arc. Pure node-to-node hops keep the full arc.
+- [x] Edge line routing matches ship flight: queue-involving edges use `straightSamples` (flat,
+  matching the ship skim height); node-to-node edges keep the quadratic `arcSamples` arc. The
+  two visualisations — drawn connector and animated ship — agree at every segment.
+- [x] Ships and queue mini-ships scale with camera zoom: `cam.scale` threaded into
+  `IsoTheme.jobMarker` (new fourth `Float` argument) and `SceneObject.RawSvg` (signature changed
+  from `(Float, Float) → Svg msg` to `(Float, Float) → Float → Svg msg`); both `shipMarker` and
+  `miniShipSvg` multiply their base scale by `camScale / 48.0`, keeping the default size at the
+  default zoom and doubling at 2× zoom. Plain theme dot radius also scales.
 
 ### Phase 6 — WebGL 3D (future)
 
@@ -1696,6 +1761,448 @@ elm-presentation bridge are all unchanged.
 | `Main.elm` fixed-increment loop | Replace with event-time-jump loop |
 | `ResourceView.elm` | Delete (was mostly commented out anyway) |
 | Test files | Adapt to new types; keep test discipline |
+
+---
+
+## Design Review (2026-06-04)
+
+Four questions examined against the current source. Findings and recommended
+actions below.
+
+---
+
+### A. Is `Lock` the right abstraction? Could it be subsumed?
+
+**What Lock does.** A `Lock` is a named shared resource with `capacity` slots
+and its own `serviceTime`. A Worker's `signoff : Maybe LockID` means "after
+service completes, acquire a slot in this lock before releasing the job to the
+output queue." Multiple Workers can share one Lock; they queue up for it in
+FIFO order. The Lock module itself is 58 lines and entirely clean.
+
+**Could it be an Interrupt?** No — Interrupt is a broadcast halt (all Workers
+pause simultaneously). Lock is a per-job resource with queued waiters and its
+own service duration. They model orthogonal phenomena.
+
+**Could it be a Worker node?** In principle yes: a Lock is isomorphic to a
+Worker with `capacity > 1` inserted as an explicit topology stage. But this
+would require:
+- Adding multi-slot capacity to Worker (currently 1 job at a time, by definition)
+- Making the sign-off queue explicit in the topology and JSON
+- Losing the "orthogonal shared resource" semantics — the Lock is not a stage
+  a job visits; it's a gating condition for a job already at a dock
+
+**Verdict: keep Lock.** The concept is correct, the code is small, and removing
+it would complicate the topology without reducing model fidelity. The friction
+is in `Engine.elm`'s sign-off path (see §C), not in `Lock.elm` itself.
+
+**One caveat.** No current scenario other than `twoParallel` uses a Lock, and
+that scenario's Lock is a boilerplate inspector, not the bosmang mechanic the
+plan describes. If the belter shipyard scenario never adds a real Lock usage,
+it could quietly die unused. Consider: does the bosmang sign-off belong in the
+belter scenario, or is the Interrupt + priority-queue drama already sufficient?
+Worth deciding before building more around it.
+
+---
+
+### B. Scenario / engine separation
+
+**The engine is clean.** `Engine.elm` contains no scenario or theme logic —
+it only speaks `NodeKind`, `EventType`, and `SimState`. This is correct.
+
+**`ScenarioConfig.elm` is where coupling leaks in.**
+
+1. `toTopologyAndState` hard-codes `"boss-meeting"` as the only recognised
+   scheduled-event `kind`, mapping it directly to `InterruptStarted /
+   InterruptEnded`. This is scenario-specific vocabulary baked into a generic
+   builder. A cleaner design: scheduled events would name engine event types
+   directly (e.g. `kind: "interrupt-start"`) or the event spec would carry a
+   typed discriminator. The current approach means adding a new scenario-level
+   event kind requires editing `ScenarioConfig.elm`.
+
+2. `nodeKindDecoder` accepts both `"boss"` and `"interrupt"` as aliases for
+   `InterruptSpec` — a leaky compatibility shim that should pick one canonical
+   name.
+
+3. `SourceSpec` hard-codes a two-priority model (`jobPriority` + a
+   `highPriorityFraction` upgrade to `High`). Scenarios that want Critical
+   arrivals, or mixed Low/Normal, cannot express this without code changes. A
+   `priorityWeights : List (Priority, Float)` list would generalise this.
+
+**`IsoRenderer.elm` mixes theme and rendering.**
+The renderer currently contains ~8 string comparisons `theme == "expanse"`,
+determining floor colours, node colours, queue colours, job marker style,
+decor placement, sparks, trails, and approach vectors. Adding a second theme
+requires touching every one of these branches. See §D.
+
+**`Des/Scenario.elm` leaks theme into init.**
+`isExpanse = cfg.meta.theme == "expanse"` controls the default render mode and
+playback state. This is acceptable as a thin convenience but would need
+revisiting if a third renderer tier (e.g. WebGL) were added.
+
+**Recommended actions (in priority order):**
+- [ ] Replace `"boss-meeting"` hard-code with a generic `InterruptSpec` event
+  kind in `ScheduledEventSpec` — e.g. `kind: "interrupt"` with `at`, `duration`.
+- [ ] Pick one canonical name: `"interrupt"` (drop `"boss"` alias).
+- [ ] Generalise `SourceSpec` arrivals from `(priority, fraction)` to
+  `priorityWeights : List (Priority, Float)` (weighted sampling).
+
+---
+
+### C. Engine simplifications
+
+Two concrete duplications worth fixing:
+
+**1. `tryQueues` / `tryRoute` are 95% the same function.**
+Both iterate a list of queues trying to enqueue a job and handle all four
+`EnqueueResult` cases identically. The only difference: `tryRoute` returns
+`(Bool, SimState)` (needed by `dispatchRoute` to detect "routed or blocked"),
+while `tryQueues` returns just `SimState`. `tryQueues` can be eliminated by
+having it call `tryRoute` and discard the `Bool`:
+
+```elm
+tryQueues : Topology -> Job -> List QueueID -> SimState -> SimState
+tryQueues topo job qids state =
+    Tuple.second (tryRoute topo job qids state)
+```
+
+This removes ~35 lines of duplicated pattern matching.
+
+**2. `becomeIdle` Worker / non-Worker split.**
+The Worker branch guards on `cfg.halted` before pulling from queue. The `_`
+branch is identical without that guard. The guard could be pulled into
+`tryPullFromQueue` as a node-state check, unifying the two branches. Minor
+gain but removes a separate structural case.
+
+**3. `startService` timed-dispatch duplication.**
+The `Worker` and `Dispatcher` cases both sample a service time, compute a
+completion deadline, set `Busy`, log `ServiceStarted`, and schedule
+`ServiceComplete`. Only the node kind differs. Extracting a helper
+`scheduleService : NodeID -> NodeData -> Job -> ServiceTime -> SimState -> SimState`
+would halve the repeated structure.
+
+**What NOT to change.** `handleEvent` dispatching on `EventType` is correct
+and clean — it maps one-to-one with the DES event model. `wakeConsumers` and
+`wakeBlockedProducers` are each single-responsibility. The `tryPreempt` logic
+is complex but correct and hard to simplify further. The `Lock` interaction
+in `onSignoffComplete` is minimal and correct.
+
+**Net estimate.** The three cleanups above would shrink `Engine.elm` by ~50
+lines (from ~720 to ~670) and eliminate one full duplicated pattern-match
+block. Tests would not need to change.
+
+---
+
+### D. Theming as a proper layer
+
+**Current state.** Theme is a `String` (`"expanse"` or `"plain"`) threaded
+through rendering calls. Every visual decision — floor colour, node colour,
+queue texture, job marker shape, decor placement, animation visibility — is
+gated by `if theme == "expanse" then … else …` scattered across `IsoRenderer`.
+
+**Proposed: an `IsoTheme` record** passed once into `viewScene` and forwarded
+to each sub-renderer. All string comparisons disappear; adding a theme means
+adding a record value.
+
+```elm
+type alias IsoTheme msg =
+    { floor      : { slab : BoxStyle, tileA : String, tileB : String, seam : String }
+    , nodeStyle  : NodeSpecKind -> Float -> BoxStyle   -- kind, utilisation
+    , queueStyle : { top : String, left : String, right : String }
+    , socketStyle : BoxStyle
+    , jobMarker  : Float -> Float -> Float -> Priority -> Svg msg
+    , decor      : NodeSpec -> { x:Float, y:Float, z:Float } -> Float -> Float -> List (SceneObject msg)
+    , sparks     : Bool
+    , trail      : Bool
+    , approach   : Bool
+    }
+
+expanseTheme : IsoTheme msg
+plainTheme   : IsoTheme msg
+```
+
+`resolveTheme : String -> IsoTheme msg` maps the meta theme string to the
+right record once, at scenario init time. After that, no string comparisons.
+
+**Cost.** Medium refactor — touches `IsoRenderer`, `Des/Scenario`, and the two
+theme definitions. Tests are unaffected (rendering is untested). Benefit is
+clean extensibility: a `supermarket` iso theme is one new record, no renderer
+edits.
+
+**Recommended order of operations:**
+1. [x] Engine cleanups (§C) — `tryQueues` unified, `becomeIdle` simplified, `scheduleService` extracted.
+2. [x] ScenarioConfig cleanups (§B) — `"boss"` alias dropped; `ScheduledEventSpec.kind` is now a typed
+   `ScheduledEventKind` variant; `SourceSpec` uses `priorityWeights : List (Priority, Float)` decoded
+   from both new (`priorityWeights` array) and legacy (`priority` + `highPriorityFraction`) JSON.
+3. [x] `IsoTheme` record (§D) — all `theme == "expanse"` comparisons removed from `IsoRenderer`;
+   `resolveTheme : String -> IsoTheme msg` is the single dispatch point; `expanseTheme` and `plainTheme`
+   are plain records; adding a new theme is one record value + zero renderer edits.
+4. Lock (§A) — no action required now; revisit when/if a second Lock scenario is designed.
+
+---
+
+## USL / Scaling Study — Theory and Target Output
+
+### Background: the Universal Scalability Law
+
+The Python project at `various/python/universal_scalability_law/` uses SimPy to sweep
+worker counts and fit the resulting throughput data to the **Universal Scalability Law**:
+
+```
+C(N) = λ · N / (1 + σ·(N−1) + κ·N·(N−1))
+```
+
+| Parameter | Name | Physical meaning in the shipyard |
+|---|---|---|
+| λ | concurrency | throughput per worker in the unconstrained limit (≈ 1 / service_time) |
+| σ | contention | fraction of time serialized — modelled by **dispatch time** (the dispatcher holding each job) |
+| κ | coherence | pair-wise coordination cost — modelled by **all-hands meetings** or **signoff lock** |
+
+Special cases:
+- κ = 0 → Amdahl's law: throughput saturates at `λ/σ`, never turns over
+- σ = 0, κ = 0 → ideal linear scaling: `C(N) = λN`
+- κ > 0 → USL: throughput peaks at `N* = √((1−σ)/κ)` and then *declines*
+
+### What the four Python screenshots demonstrate
+
+The screenshots were produced by `usl2.py`, which swept workers 1..50 with 4 replicas
+per point, measuring throughput (cumulative service time) and utilisation, with
+parameters `{service_time=30, dispatch_time=2, bosmang_approval_time, allhands_duration}`:
+
+| Screenshot | Parameters | Shape | Interpretation |
+|---|---|---|---|
+| 4 | approval=0, meetings=0 | Linear rise then flat | Ideal: throughput tracks workers, util drops as workers exceed demand |
+| 1 | approval=0, meetings=5 ticks | Small hump then flat | Low σ from dispatch; mild κ from short meetings |
+| 2 | approval=0, meetings=50 ticks | Pronounced noise at high N | Long meetings → high variance; throughput degrades |
+| 3 | approval=3, meetings=5 ticks | Saturation at ~10 workers, util≈1 | Amdahl bottleneck: signoff lock serialises all workers regardless of count |
+
+Screenshot 3 is the most striking: the bosmang approval time acts as a shared
+serialising resource, capping throughput almost immediately while keeping utilisation
+near 100% — exactly the scenario the Lock mechanic was built to model.
+
+### Elm-des vs Python project: what each brings
+
+| Capability | Python (SimPy) | elm-des |
+|---|---|---|
+| DES engine | simpy | Custom Elm engine |
+| Worker sweep | ✅ | ✅ (`Sweep.run`) |
+| Ensemble / replicas | partial (hard-coded 4×) | ✅ (`Ensemble.run`) |
+| Dispatch overhead | ✅ | ✅ (`dispatchTime`) |
+| All-hands meetings | ✅ (random, gathered) | ✅ (`stochasticMeeting`; fixed `meetingEvery`/`meetingLen` kept for demos) |
+| Signoff lock (approval time) | ✅ (`bosmang_approval_time`) | ✅ (`commLockTime`) |
+| Graceful interrupt | ❌ | ✅ |
+| Scatter + band plot | ✅ | ❌ **missing** |
+| Dual Y-axis (throughput + util) | ✅ | ❌ **missing** |
+| USL curve fitting | ✅ (scipy) | ❌ **missing** |
+| Visual DES playback | ❌ | ✅ (isometric SVG) |
+| Event log / time travel | ❌ | ✅ |
+| Priority queues, preemption | ❌ | ✅ |
+| JSON scenario config | ❌ | ✅ |
+
+### Target chart format (to recreate the Python screenshots in elm-des)
+
+```
+Y-left  (blue): throughput (jobs / tick)
+Y-right (red):  utilisation (0..1)
+
+Per series:
+  - scatter dots (individual replicas, alpha 0.25)
+  - solid trend line (mean per worker count)
+  - shaded band (± 1 stdDev, alpha 0.1)
+
+Overlay (optional):
+  - fitted USL curve in the same colour, dashed
+  - caption: "σ = 0.04 (contention)  κ = 0.0002 (coherence)"
+```
+
+### Required additions to Sweep / Demo
+
+#### 1. Scatter + band visualisation (`Demo.elm` / `Sweep.elm`)
+
+`SweepPoint` already carries `rawThroughput : List Float` and `rawCycleTime : List Float`
+(individual replica values). Add analogous `rawUtilisation : List Float` to `SweepPoint`.
+In `viewSweepChart`:
+- Draw each raw value as a small SVG circle (opacity 0.25) at the correct (workers, value) position
+- Draw a solid polyline through the per-worker means
+- Draw an SVG `<polygon>` for the ±1σ band (or the p25–p75 range from `Distribution`)
+
+#### 2. Dual Y-axis
+
+Render throughput on the left scale (blue) and utilisation on the right scale (red)
+in the same chart, sharing the X axis (worker count). Both axes are already computed
+in `EnsembleStats`; surface `utilisation : Dict Int Distribution` from the per-replica
+`Metrics.compute` calls inside `Sweep.buildScenario`.
+
+`SweepPoint` additions:
+```elm
+, utilisationMean : Float
+, utilisationDist : Distribution
+, rawUtilisation  : List Float
+```
+
+#### 3. USL curve fitting (pure Elm, no scipy)
+
+Implement Newton-Raphson or a simple gradient-descent minimiser over the three
+USL parameters (λ, σ, κ), fitting to the per-worker-count mean throughput values
+collected from the sweep. The loss function is sum of squared residuals.
+
+```elm
+-- Sweep.elm
+type alias UslFit =
+    { lambda      : Float   -- concurrency baseline
+    , sigma       : Float   -- contention
+    , kappa       : Float   -- coherence
+    , rSquared    : Float   -- goodness of fit
+    , peakWorkers : Maybe Int  -- floor(sqrt((1-σ)/κ)) if κ > 0
+    }
+
+uslCurve : Float -> Float -> Float -> Int -> Float
+uslCurve lambda sigma kappa n =
+    lambda * toFloat n / (1 + sigma * toFloat (n-1) + kappa * toFloat (n * (n-1)))
+
+fitUsl : List (Int, Float) -> UslFit   -- (workers, meanThroughput) pairs
+```
+
+Overlay the fitted curve as a dashed polyline on the chart.
+Report σ and κ in a small table below the chart with a tooltip explaining
+what each parameter means in the shipyard context.
+
+#### 4. Four canonical sweep variants matching the Python screenshots
+
+Replace the current default `SweepConfig.variants` with four variants that
+directly recreate the four Python scenarios (scaled to elm-des time units):
+
+| Variant | dispatchTime | meetingEvery | meetingLen | commLockTime | Expected shape |
+|---|---|---|---|---|---|
+| "Ideal (no overhead)" | 0 | 0 | 0 | 0 | Linear → flat |
+| "Dispatch overhead (σ dominant)" | 2 | 0 | 0 | 0 | Early saturation |
+| "All-hands meetings (κ effect, short)" | 2 | 500 | 5 | 0 | Moderate hump |
+| "Bosmang approval (Amdahl bottleneck)" | 2 | 500 | 5 | 3 | Immediate saturation, util≈1 |
+
+These correspond to screenshots 4→1→2/1→3 and make the USL theory vivid.
+
+#### 5. Showcase parameter set (required to see variance growth)
+
+The **variance growth with meetings** — clearly visible in the Python screenshots
+(scatter spread increases with worker count) — is correctly modelled in elm-des
+but invisible at the current defaults (`maxWorkers = 6`, `duration = 400`).
+
+**Why it only appears at scale:**
+- Each meeting destroys N×D worker-capacity-ticks (N workers × D meeting duration)
+- Whether jobs are in-flight when a meeting fires depends on stochastic arrivals
+- The outcome variance grows with N because more workers means a larger swing
+  between "meeting hit during a slack period" vs "meeting hit during a peak"
+- At N ≤ 10 the effect is below the noise floor of normal service-time variance
+
+**Recommended showcase config:**
+```elm
+{ maxWorkers = 50
+, replicas   = 20        -- 20 dots per X-point, enough to show spread
+, duration   = 2000      -- long enough for ~4 meetings at period=500
+, serviceTimeMu  = 3.5   -- service_time ≈ 30 ticks (exp(3.5) ≈ 33)
+, serviceTimeSig = 0.3
+}
+```
+
+With these settings the meeting-duration variants will show growing scatter at N > 20,
+matching the Python screenshots.
+
+Note: this earlier assumption (fixed-period meetings) was wrong for the Python model —
+the notebook's meeting timing is random. elm-des now samples meeting intervals and
+durations stochastically (`Engine.onMeetingStart`, `stochasticMeeting`). See the next
+section for why this matters and which differences remain.
+
+### Where the variance really comes from: synchronised stoppage
+
+Source notes: `queueing-variance.md`; experiment script `allhands_variance.py`
+(SimPy re-implementation of the notebook `usl2.ipynb`: Source → Dispatcher (cap 1,
+mean 2) → n Workers (exp. service, mean 30), T = 2000).
+
+**Rule: delays that hit workers independently average out; delays that hit everyone at
+once do not.** Switching time on every job lowers throughput but adds almost no variance
+(hundreds of jobs per run average it away). A shared stoppage — all workers halted by the
+same event — is what produces the large spread.
+
+#### What the Python notebook does
+
+`AllHands` requests the worker resource one worker at a time. Each request joins the back of
+the FIFO line behind all waiting jobs. Collected workers sit idle, so capacity shrinks and the
+backlog grows. In 500 seeds per setting only ~2–4 % of runs ever got everyone into a meeting
+(n = 2..40). Consequences:
+
+- meeting duration 5 vs 50 gives practically the same result (the meeting rarely completes),
+- the spread comes mainly from *when* the first call happens (random, mean 500, run 2000),
+- after the first call capacity stays degraded for the rest of the run.
+
+14 workers, duration 5, 200 seeds:
+
+| Variant | Throughput | Std dev |
+|---|---|---|
+| No all-hands | 13.5 | 0.19 |
+| Notebook all-hands | 8.4 | 2.90 |
+| Call jumps the queue (priority -1) | 11.9 | 0.79 |
+
+#### Mechanism comparison (14 workers, 300 seeds, call jumps the queue)
+
+| Variant | Throughput | Std dev |
+|---|---|---|
+| Baseline | 13.5 | 0.19 |
+| Meetings, mean interval 50 / 200 / 500 | 11.1 / 9.3 / 7.5 | 1.19 / 2.25 / 2.94 |
+| Switching time 3 / 10 on every job | 12.4 / 10.2 | 0.12 / 0.14 |
+| Rare stall of 300 / 1000 (1 % of jobs) | 12.4 / 10.8 | 0.40 / 0.91 |
+
+Even fixed-length meetings (200) give std 1.83, so random *timing* alone matters.
+
+#### Closed-form estimate (fixed-length meetings, random intervals, no catch-up)
+
+```
+G = S · (1 + 1/2 + … + 1/n − 1)   gathering loss (S = mean service time; G ≈ 68 for n = 14, S = 30)
+L = D + G                         stop per meeting (D = meeting length)
+f = L / (P + L)                   fraction of time lost (P = mean time from meeting end to next call)
+N = T / (P + L)                   meetings per run (T = run length)
+
+mean ≈ C · (1 − f)
+std  ≈ C · f · (1 − f) / √N       (add baseline noise as root of summed squares)
+```
+
+C = throughput without meetings (≈ 13.5 at n = 14). Checks against simulation:
+
+| D | T | Simulated std | Formula std |
+|---|---|---|---|
+| 50 | 2000 | 1.05 | 1.17 |
+| 200 | 2000 | 1.83 | 1.91 |
+| 500 | 2000 | 2.33 | 2.46 |
+| 50 | 20000 | 0.37 | 0.38 |
+| 200 | 20000 | 0.64 | 0.62 |
+| 500 | 20000 | 0.81 | 0.80 |
+
+Implications:
+
+- Variance is *not* proportional to meeting time: it grows roughly with L² for short meetings,
+  then levels off and falls (a team almost always in meetings is predictably slow).
+- Std shrinks ~1/√N with run length — this is a **short-run effect**; the showcase config
+  (`duration = 2000`) is deliberately short for that reason.
+- Catch-up condition: with spare capacity (40 workers, D = 200, T = 20000) std was unchanged
+  with or without meetings (0.21) — the backlog is worked off afterwards.
+- The formula does not apply to the original notebook, where the meeting usually never starts.
+
+#### Gaps between elm-des and the Python model
+
+| Aspect | pysim notebook | elm-des |
+|---|---|---|
+| Meeting timing | random (exponential gaps) | ✅ stochastic (`stochasticMeeting`); older `scheduledEvents` meetings are fixed-time and do not reproduce the effect |
+| Gathering | workers collected one at a time; a free worker is held until all have arrived | ✅ `meetingGather` phase: idle workers captured at once, busy ones when they finish. The `grip` parameter models competition with the live job stream (grip = 0 → clean drain-then-halt barrier) |
+| Meeting vs queued jobs | call joins back of the FIFO behind waiting jobs (notebook) or jumps it (priority variant) | determined by `grip`; no exact equivalent of either variant |
+| Plain `InterruptStarted` (graceful interrupt) | n/a | sets `halted` only: a busy worker finishes and stops pulling; nobody waits, no capacity is lost while gathering — cannot show the effect |
+| Output queue full with `Block` | stalled stage backs up into previous stage | `tryQueues` returns `WasBlocked`; verify the job is held rather than dropped (the notes recorded it vanishing) |
+| Replica seeding | independent per run | `Ensemble.generateSeeds` advances one stream one step per replica, so replicas are *not* independent. Use `Random.independentSeed` or a proper split |
+
+#### Follow-ups
+
+1. Fix replica seeding in `Ensemble.generateSeeds` (affects every spread statistic, not just meetings).
+2. Confirm `Block` stalls the producer instead of dropping the job.
+3. Optional: a "call jumps the queue" vs "call joins the queue" switch to reproduce both Python variants.
+4. Test with a fixed job count per run to check the 1/√N behaviour.
+5. Add a test comparing simulated std against the closed-form estimate above (loose tolerance, ~10 %).
 
 ---
 
