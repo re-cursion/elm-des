@@ -31,10 +31,10 @@ scenario =
                 |> Topology.addInputEdge  { from = QueueID 2, to = NodeID 3 }
 
         sourceCfg =
-            { arrivalRate = 0.5, jobPriority = Normal, highPriorityFraction = 0.0, jobLabel = "job" }
+            { arrivalRate = 0.5, priorityWeights = [ ( Job.Normal, 1.0 ) ], jobLabel = "job" }
 
         workerCfg =
-            { serviceTime = Deterministic 3, preemptive = False, signoff = Nothing, halted = False }
+            { serviceTime = Deterministic 3, preemptive = False, signoff = Nothing, halted = False, pendingHalt = False }
 
         mkQ =
             Queue.empty { capacity = 10, discipline = Queue.FIFO, overflow = Queue.Block }
@@ -60,7 +60,7 @@ runFor duration =
     let
         ( topo, init ) = scenario
     in
-    Engine.advanceUntil (EventTime duration) topo init
+    Engine.advanceUntil (EventTime (toFloat duration)) topo init
 
 
 -- ── Tests ─────────────────────────────────────────────────────────────────────
@@ -112,7 +112,7 @@ suite =
                         n = List.length m.cycleTimes
                         expected =
                             if n > 0 then
-                                toFloat (List.sum m.cycleTimes) / toFloat n
+                                List.sum m.cycleTimes / toFloat n
                             else
                                 0.0
                     in
@@ -178,6 +178,7 @@ suite =
                                 , preemptive  = False
                                 , signoff     = Nothing
                                 , halted      = False
+                                , pendingHalt = False
                                 }
 
                         base =

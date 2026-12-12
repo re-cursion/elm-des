@@ -25,6 +25,9 @@ type EventType
     | SignoffComplete  NodeID LockID JobID
     | InterruptStarted
     | InterruptEnded
+    | InterruptPending Int  -- graceful: wait for workers to finish, then halt for N ticks
+    | MeetingStart          -- stochastic all-hands: halt all, sample random duration, reschedule
+    | MeetingEnd            -- stochastic all-hands: resume all, sample random interval, schedule next start
     | WorkerHalted  NodeID   -- logged when a worker enters halted state
     | WorkerResumed NodeID   -- logged when a worker exits halted state
 

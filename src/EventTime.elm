@@ -1,21 +1,33 @@
-module EventTime exposing (EventTime(..), eventTime2Int, addTimes, compareTimes)
+module EventTime exposing
+    ( EventTime(..)
+    , eventTimeValue
+    , eventTime2Int    -- kept for callers that need Int (scrubber, display)
+    , addTimes
+    , compareTimes
+    )
 
 
+type EventTime
+    = EventTime Float
 
-type EventTime 
-    = EventTime Int
+
+-- Exact Float value of the timestamp.
+eventTimeValue : EventTime -> Float
+eventTimeValue (EventTime t) =
+    t
 
 
+-- Rounded to the nearest Int (for scrubbers, display, and legacy callers).
 eventTime2Int : EventTime -> Int
-eventTime2Int (EventTime time)
-    = time
+eventTime2Int (EventTime t) =
+    round t
+
 
 addTimes : EventTime -> EventTime -> EventTime
-addTimes t0 t1 = 
-    (EventTime ((t0 |> eventTime2Int) + (t1 |> eventTime2Int)))
-
+addTimes (EventTime a) (EventTime b) =
+    EventTime (a + b)
 
 
 compareTimes : EventTime -> EventTime -> Order
-compareTimes tim0 tim1 = 
-    (compare (tim0 |> eventTime2Int) (tim1 |> eventTime2Int))
+compareTimes (EventTime a) (EventTime b) =
+    compare a b

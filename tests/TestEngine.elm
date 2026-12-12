@@ -31,10 +31,10 @@ threeNodeScenario =
                 |> Topology.addInputEdge  { from = QueueID 2, to = NodeID 3 }
 
         sourceCfg =
-            { arrivalRate = 1.0, jobPriority = Normal, highPriorityFraction = 0.0, jobLabel = "job" }
+            { arrivalRate = 1.0, priorityWeights = [ ( Normal, 1.0 ) ], jobLabel = "job" }
 
         workerCfg =
-            { serviceTime = Exponential 1.0, preemptive = False, signoff = Nothing, halted = False }
+            { serviceTime = Exponential 1.0, preemptive = False, signoff = Nothing, halted = False, pendingHalt = False }
 
         mkQ =
             Queue.empty { capacity = 5, discipline = Queue.FIFO, overflow = Queue.Block }
@@ -112,10 +112,10 @@ forkJoinScenario =
                 |> Topology.addInputEdge  { from = QueueID 4, to = NodeID 5 }
 
         sourceCfg =
-            { arrivalRate = 1.0, jobPriority = Normal, highPriorityFraction = 0.0, jobLabel = "job" }
+            { arrivalRate = 1.0, priorityWeights = [ ( Normal, 1.0 ) ], jobLabel = "job" }
 
         workerCfg =
-            { serviceTime = Deterministic 3, preemptive = False, signoff = Nothing, halted = False }
+            { serviceTime = Deterministic 3, preemptive = False, signoff = Nothing, halted = False, pendingHalt = False }
 
         dispCfg =
             { rule = ShortestQueue, roundRobinIndex = 0, serviceTime = Nothing }
@@ -338,10 +338,10 @@ suite =
                             { rule = RandomChoice, roundRobinIndex = 0, serviceTime = Nothing }
 
                         workerCfg =
-                            { serviceTime = Deterministic 3, preemptive = False, signoff = Nothing, halted = False }
+                            { serviceTime = Deterministic 3, preemptive = False, signoff = Nothing, halted = False, pendingHalt = False }
 
                         sourceCfg =
-                            { arrivalRate = 1.0, jobPriority = Normal, highPriorityFraction = 0.0, jobLabel = "job" }
+                            { arrivalRate = 1.0, priorityWeights = [ ( Normal, 1.0 ) ], jobLabel = "job" }
 
                         mkQ =
                             Queue.empty { capacity = 10, discipline = Queue.FIFO, overflow = Queue.Block }
@@ -428,7 +428,7 @@ suite =
                                 |> SimState.scheduleEvent
                                     (Event.event state1.clock InterruptStarted)
                                 |> SimState.scheduleEvent
-                                    (Event.event (EventTime (EventTime.eventTime2Int state1.clock + 5)) InterruptEnded)
+                                    (Event.event (EventTime (EventTime.eventTimeValue state1.clock + 5)) InterruptEnded)
                         state3 = drainN 50 topo state2
                         -- After interrupt ends, workers should have started new service
                         startedAfterEnd =
@@ -451,9 +451,9 @@ suite =
                                 |> Topology.addOutputEdge { from = NodeID 2, to = QueueID 2 }
                                 |> Topology.addInputEdge  { from = QueueID 2, to = NodeID 3 }
 
-                        normalSrc = { arrivalRate = 0.5, jobPriority = Normal, highPriorityFraction = 0.0, jobLabel = "job" }
-                        highSrc   = { normalSrc | highPriorityFraction = 1.0 }
-                        wrkCfg    = { serviceTime = Deterministic 20, preemptive = True, signoff = Nothing, halted = False }
+                        normalSrc = { arrivalRate = 0.5, priorityWeights = [ ( Normal, 1.0 ) ], jobLabel = "job" }
+                        highSrc   = { normalSrc | priorityWeights = [ ( High, 1.0 ) ] }
+                        wrkCfg    = { serviceTime = Deterministic 20, preemptive = True, signoff = Nothing, halted = False, pendingHalt = False }
                         mkQ       = Queue.empty { capacity = 10, discipline = Queue.PriorityFIFO, overflow = Queue.Block }
 
                         ( jid1, s0 ) = SimState.nextJobID (SimState.init (Random.initialSeed 7))
@@ -485,8 +485,8 @@ suite =
                                 |> Topology.addOutputEdge { from = NodeID 2, to = QueueID 2 }
                                 |> Topology.addInputEdge  { from = QueueID 2, to = NodeID 3 }
 
-                        srcCfg = { arrivalRate = 0.3, jobPriority = Normal, highPriorityFraction = 0.5, jobLabel = "job" }
-                        wrkCfg = { serviceTime = Deterministic 3, preemptive = True, signoff = Nothing, halted = False }
+                        srcCfg = { arrivalRate = 0.3, priorityWeights = [ ( Normal, 0.5 ), ( High, 0.5 ) ], jobLabel = "job" }
+                        wrkCfg = { serviceTime = Deterministic 3, preemptive = True, signoff = Nothing, halted = False, pendingHalt = False }
                         mkQ    = Queue.empty { capacity = 20, discipline = Queue.PriorityFIFO, overflow = Queue.Block }
 
                         ( jid1, s0 ) = SimState.nextJobID (SimState.init (Random.initialSeed 55))

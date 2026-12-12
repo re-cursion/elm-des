@@ -1,6 +1,7 @@
 module Engine exposing
     ( processNextEvent
     , advanceUntil
+    , advanceUntilCapped
     , drainAll
     , drainBounded
     )
@@ -44,6 +45,24 @@ advanceUntil deadline topo state =
                 advanceUntil deadline topo (processNextEvent topo state)
 
 
+-- Advance to `deadline` but process at most `maxEvents` events.
+-- Useful for the animation loop: keeps each frame bounded even at high speed.
+advanceUntilCapped : Int -> EventTime -> Topology -> SimState -> SimState
+advanceUntilCapped maxEvents deadline topo state =
+    if maxEvents <= 0 then
+        state
+    else
+        case state.eventQueue of
+            [] ->
+                state
+
+            next :: _ ->
+                if compareTimes next.time deadline == GT then
+                    state
+                else
+                    advanceUntilCapped (maxEvents - 1) deadline topo (processNextEvent topo state)
+
+
 -- Drain at most maxEvents events (prevents infinite loops when Source nodes
 -- keep scheduling new arrivals).
 drainAll : Topology -> SimState -> SimState
@@ -83,6 +102,15 @@ handleEvent topo evt state =
         InterruptEnded ->
             onInterruptResumed topo state
 
+        InterruptPending duration ->
+            onInterruptPending topo duration state
+
+        MeetingStart ->
+            onMeetingStart topo state
+
+        MeetingEnd ->
+            onMeetingEnd topo state
+
         -- All other event types are purely informational (already logged)
         _ ->
             state
@@ -121,11 +149,7 @@ onInterruptResumed topo state =
                                 |> SimState.logEvent (event state.clock (WorkerResumed (NodeID nid)))
                     in
                     if node.state == Idle then
-                        case Topology.nodeInput (NodeID nid) topo of
-                            Just qid ->
-                                tryPullFromQueue topo (NodeID nid) resumedNode qid acc1
-                            Nothing ->
-                                acc1
+                        tryPullFromAnyQueue topo (NodeID nid) resumedNode acc1
                     else
                         acc1
 
@@ -134,6 +158,191 @@ onInterruptResumed topo state =
         )
         state
         state.nodes
+
+
+-- ── Graceful interrupt: wait for workers to finish, then halt ─────────────────
+
+-- Fired by a scheduled InterruptPending event.
+-- Idle workers are halted immediately; busy workers get pendingHalt=True and
+-- finish their current job before halting.  When the last pending worker
+-- settles, checkGracefulComplete fires the actual InterruptStarted and
+-- schedules InterruptEnded.
+onInterruptPending : Topology -> Int -> SimState -> SimState
+onInterruptPending topo duration state =
+    let
+        state1 =
+            { state | gracefulInterruptDuration = Just duration }
+
+        state2 =
+            Dict.foldl
+                (\nid node acc ->
+                    case node.kind of
+                        Worker cfg ->
+                            case node.state of
+                                Idle ->
+                                    -- already idle: halt now and log it
+                                    SimState.putNode (NodeID nid) { node | kind = Worker { cfg | halted = True } } acc
+                                        |> SimState.logEvent (event acc.clock (WorkerHalted (NodeID nid)))
+
+                                _ ->
+                                    -- busy: mark as pending, will halt when service finishes
+                                    SimState.putNode (NodeID nid) { node | kind = Worker { cfg | pendingHalt = True } } acc
+
+                        _ ->
+                            acc
+                )
+                state1
+                state1.nodes
+    in
+    checkGracefulComplete topo state2
+
+
+-- Called after any worker becomes idle during a graceful interrupt.
+-- If no workers remain with pendingHalt=True, fires InterruptStarted and
+-- schedules InterruptEnded from the current clock time.
+checkGracefulComplete : Topology -> SimState -> SimState
+checkGracefulComplete _ state =
+    let
+        anyPending =
+            Dict.values state.nodes
+                |> List.any
+                    (\node ->
+                        case node.kind of
+                            Worker cfg -> cfg.pendingHalt
+                            _          -> False
+                    )
+    in
+    if anyPending then
+        state
+    else
+        case state.gracefulInterruptDuration of
+            Nothing ->
+                state
+
+            Just duration ->
+                let
+                    (EventTime t) = state.clock
+                in
+                { state | gracefulInterruptDuration = Nothing }
+                    |> SimState.logEvent (event state.clock InterruptStarted)
+                    |> SimState.scheduleEvent (event (EventTime (t + toFloat duration)) InterruptEnded)
+
+
+-- ── Stochastic all-hands meetings ────────────────────────────────────────────
+-- Mirrors the Python USL `AllHands` loop: meeting intervals and durations are
+-- exponentially-distributed and sampled from the simulation seed, so every
+-- replica gets a different number of meetings at different times for different
+-- lengths.  This (unlike fixed scheduled interrupts) produces the large,
+-- N-growing throughput variance seen in the Python study.
+
+-- A meeting begins: sample a random duration and enter the *gather* phase.
+-- Idle workers are captured (halted) at once.  Busy workers are captured later,
+-- as they finish jobs — but with probability `grip` a finishing worker escapes
+-- back to work if work is waiting, deferring the meeting.  Higher grip = slower,
+-- progressive lock that strangles throughput and grows variance with N,
+-- mirroring Python's `request_n_resources_and_meet` competing with the live job
+-- stream.  grip = 0 collapses to a clean drain-then-halt barrier.
+onMeetingStart : Topology -> SimState -> SimState
+onMeetingStart topo state =
+    case state.stochasticMeeting of
+        Nothing ->
+            state
+
+        Just mc ->
+            let
+                ( dur, seed1 ) =
+                    sampleExp (1.0 / max 0.01 mc.meanDuration) state.seed
+
+                state1 =
+                    { state | seed = seed1, meetingGather = Just dur }
+
+                -- Capture all currently-idle workers immediately (no work to defer with).
+                state2 =
+                    Dict.foldl
+                        (\nid node acc ->
+                            case node.kind of
+                                Worker cfg ->
+                                    if node.state == Idle && not cfg.halted then
+                                        SimState.putNode (NodeID nid)
+                                            { node | kind = Worker { cfg | halted = True } } acc
+                                            |> SimState.logEvent (event acc.clock (WorkerHalted (NodeID nid)))
+                                    else
+                                        acc
+
+                                _ ->
+                                    acc
+                        )
+                        state1
+                        state1.nodes
+            in
+            checkGatherComplete topo state2
+
+
+-- Gather completes once every worker is halted: clear the gather flag and
+-- schedule the meeting's end after the sampled duration.
+checkGatherComplete : Topology -> SimState -> SimState
+checkGatherComplete _ state =
+    case state.meetingGather of
+        Nothing ->
+            state
+
+        Just dur ->
+            if allWorkersHalted state then
+                let
+                    (EventTime t) = state.clock
+                in
+                { state | meetingGather = Nothing }
+                    |> SimState.logEvent (event state.clock InterruptStarted)
+                    |> SimState.scheduleEvent (event (EventTime (t + dur)) MeetingEnd)
+            else
+                state
+
+
+allWorkersHalted : SimState -> Bool
+allWorkersHalted state =
+    Dict.values state.nodes
+        |> List.all
+            (\node ->
+                case node.kind of
+                    Worker cfg -> cfg.halted
+                    _          -> True
+            )
+
+
+-- True if any of this node's input queues holds a job it could pull.
+workAvailable : Topology -> NodeID -> SimState -> Bool
+workAvailable topo nid state =
+    Topology.nodeInputs nid topo
+        |> List.any
+            (\qid ->
+                case SimState.getQueue qid state of
+                    Just q  -> not (Queue.isEmpty q)
+                    Nothing -> False
+            )
+
+
+-- A meeting ends: resume all workers, sample the next interval, schedule the
+-- next meeting start.  Also serves as the t=0 bootstrap (resume is a no-op when
+-- nothing is halted), kicking off the recurring loop.
+onMeetingEnd : Topology -> SimState -> SimState
+onMeetingEnd topo state =
+    case state.stochasticMeeting of
+        Nothing ->
+            state
+
+        Just mc ->
+            let
+                resumed =
+                    onInterruptResumed topo state
+
+                ( gap, seed1 ) =
+                    sampleExp (1.0 / max 0.01 mc.meanInterval) resumed.seed
+
+                (EventTime t) =
+                    resumed.clock
+            in
+            { resumed | seed = seed1 }
+                |> SimState.scheduleEvent (event (EventTime (t + gap)) MeetingStart)
 
 
 -- ── Source: new job arrives ───────────────────────────────────────────────────
@@ -145,12 +354,12 @@ onJobArrived topo nid jid state =
             case kind of
                 Source cfg ->
                     let
-                        -- Sample priority: fraction of arrivals get High priority
+                        -- Sample priority from weighted list (normalised internally).
                         ( roll, seed0 ) =
                             Random.step (Random.float 0 1) state.seed
 
                         priority =
-                            if roll < cfg.highPriorityFraction then High else cfg.jobPriority
+                            samplePriority cfg.priorityWeights roll
 
                         rawJob =
                             newJob jid priority 1.0 cfg.jobLabel state.clock
@@ -384,36 +593,7 @@ tryRoute topo job qids state =
 
 tryQueues : Topology -> Job -> List QueueID -> SimState -> SimState
 tryQueues topo job qids state =
-    case qids of
-        [] ->
-            state
-
-        qid :: rest ->
-            case SimState.getQueue qid state of
-                Nothing ->
-                    tryQueues topo job rest state
-
-                Just queue ->
-                    case Queue.enqueue job queue of
-                        Enqueued queue1 ->
-                            state
-                                |> SimState.putQueue qid queue1
-                                |> SimState.logEvent (event state.clock (JobEnqueued qid job.id))
-                                |> wakeConsumers topo qid
-
-                        WasBlocked ->
-                            tryQueues topo job rest state
-
-                        DroppedExisting droppedID queue1 ->
-                            state
-                                |> SimState.putQueue qid queue1
-                                |> SimState.logEvent (event state.clock (JobDropped qid droppedID))
-                                |> SimState.logEvent (event state.clock (JobEnqueued qid job.id))
-                                |> wakeConsumers topo qid
-
-                        DroppedIncoming ->
-                            state
-                                |> SimState.logEvent (event state.clock (JobDropped qid job.id))
+    Tuple.second (tryRoute topo job qids state)
 
 
 -- After a job enters a queue, wake consumers:
@@ -428,7 +608,7 @@ wakeConsumers topo qid state =
                 Just node ->
                     case ( node.state, node.kind ) of
                         ( Idle, Worker cfg ) ->
-                            if cfg.halted then
+                            if cfg.halted || cfg.pendingHalt || acc.gracefulInterruptDuration /= Nothing then
                                 acc
                             else
                                 tryPullFromQueue topo nid node qid acc
@@ -502,33 +682,91 @@ tryPreempt topo nid workerNode busyJid qid state =
 
 becomeIdle : Topology -> NodeID -> NodeData -> SimState -> SimState
 becomeIdle topo nid node state =
+    case node.kind of
+        Worker cfg ->
+            if cfg.pendingHalt then
+                -- Graceful interrupt: this worker just finished its last job before halting.
+                let
+                    haltedNode = { node | state = Idle, kind = Worker { cfg | pendingHalt = False, halted = True } }
+                    state1     = SimState.putNode nid haltedNode state
+                                    |> SimState.logEvent (event state.clock (WorkerHalted nid))
+                in
+                checkGracefulComplete topo state1
+
+            else if cfg.halted then
+                SimState.putNode nid { node | state = Idle } state
+
+            else
+                case state.meetingGather of
+                    Just _ ->
+                        gatherWorker topo nid node cfg state
+
+                    Nothing ->
+                        let idleNode = { node | state = Idle }
+                        in  SimState.putNode nid idleNode state
+                                |> tryPullFromAnyQueue topo nid idleNode
+
+        _ ->
+            let idleNode = { node | state = Idle }
+            in  SimState.putNode nid idleNode state
+                    |> tryPullFromAnyQueue topo nid idleNode
+
+
+-- During a meeting's gather phase, a worker that just finished either escapes
+-- back to work (probability = grip, only if work is waiting) or is captured
+-- (halted) for the meeting.  Capture advances the barrier toward completion.
+gatherWorker : Topology -> NodeID -> NodeData -> Node.WorkerConfig -> SimState -> SimState
+gatherWorker topo nid node cfg state =
     let
         idleNode =
             { node | state = Idle }
 
-        state1 =
-            SimState.putNode nid idleNode state
+        grip =
+            state.stochasticMeeting |> Maybe.map .grip |> Maybe.withDefault 0.0
+
+        -- Cap escape probability below 1 so capture always makes progress.
+        escapeProb =
+            0.9 * clamp 0.0 1.0 grip
+
+        ( roll, seed1 ) =
+            Random.step (Random.float 0.0 1.0) state.seed
     in
-    case node.kind of
-        Worker cfg ->
-            -- Workers wait out an active interrupt before pulling new work
-            if cfg.halted then
-                state1
+    if workAvailable topo nid state && roll < escapeProb then
+        -- Escape: keep working, deferring the meeting.
+        SimState.putNode nid idleNode { state | seed = seed1 }
+            |> tryPullFromAnyQueue topo nid idleNode
+
+    else
+        -- Captured: halt for the meeting, then check if the barrier is complete.
+        let
+            haltedNode = { node | state = Idle, kind = Worker { cfg | halted = True } }
+        in
+        SimState.putNode nid haltedNode { state | seed = seed1 }
+            |> SimState.logEvent (event state.clock (WorkerHalted nid))
+            |> checkGatherComplete topo
+
+
+-- Try each of the node's input queues in order; pull from the first non-empty one.
+tryPullFromAnyQueue : Topology -> NodeID -> NodeData -> SimState -> SimState
+tryPullFromAnyQueue topo nid node state =
+    List.foldl
+        (\qid ( done, s ) ->
+            if done then
+                ( done, s )
             else
-                case Topology.nodeInput nid topo of
-                    Just qid ->
-                        tryPullFromQueue topo nid idleNode qid state1
+                case SimState.getQueue qid s of
+                    Just q ->
+                        if Queue.isEmpty q then
+                            ( False, s )
+                        else
+                            ( True, tryPullFromQueue topo nid node qid s )
 
                     Nothing ->
-                        state1
-
-        _ ->
-            case Topology.nodeInput nid topo of
-                Just qid ->
-                    tryPullFromQueue topo nid idleNode qid state1
-
-                Nothing ->
-                    state1
+                        ( False, s )
+        )
+        ( False, state )
+        (Topology.nodeInputs nid topo)
+        |> Tuple.second
 
 
 tryPullFromQueue : Topology -> NodeID -> NodeData -> QueueID -> SimState -> SimState
@@ -585,51 +823,12 @@ startService : Topology -> NodeID -> NodeData -> Job -> SimState -> SimState
 startService topo nid node job state =
     case node.kind of
         Worker cfg ->
-            let
-                stamped =
-                    { job | history = ( state.clock, ServiceStarted nid job.id ) :: job.history }
-
-                ( duration, seed1 ) =
-                    ServiceTime.sample cfg.serviceTime stamped.size state.seed
-
-                completionTime =
-                    addTimes state.clock (EventTime duration)
-
-                busyNode =
-                    { node | state = Busy stamped.id completionTime }
-            in
-            { state | seed = seed1 }
-                |> SimState.putJob stamped
-                |> SimState.putNode nid busyNode
-                |> SimState.logEvent (event state.clock (ServiceStarted nid stamped.id))
-                |> SimState.scheduleEvent (event completionTime (ServiceComplete nid stamped.id))
+            scheduleService nid node job cfg.serviceTime state
 
         Dispatcher cfg ->
             case cfg.serviceTime of
-                Nothing ->
-                    -- Instant routing: decide and forward the job right now
-                    dispatchRoute topo nid node cfg job state
-
-                Just st ->
-                    -- Timed dispatch: hold the job in Busy for the service duration
-                    let
-                        stamped =
-                            { job | history = ( state.clock, ServiceStarted nid job.id ) :: job.history }
-
-                        ( duration, seed1 ) =
-                            ServiceTime.sample st stamped.size state.seed
-
-                        completionTime =
-                            addTimes state.clock (EventTime duration)
-
-                        busyNode =
-                            { node | state = Busy stamped.id completionTime }
-                    in
-                    { state | seed = seed1 }
-                        |> SimState.putJob stamped
-                        |> SimState.putNode nid busyNode
-                        |> SimState.logEvent (event state.clock (ServiceStarted nid stamped.id))
-                        |> SimState.scheduleEvent (event completionTime (ServiceComplete nid stamped.id))
+                Nothing -> dispatchRoute topo nid node cfg job state
+                Just st -> scheduleService nid node job st state
 
         Sink ->
             let
@@ -642,6 +841,30 @@ startService topo nid node job state =
 
         _ ->
             state
+
+
+{-| Stamp the job, sample a duration, set the node Busy, and schedule
+ServiceComplete. Used by both Worker and timed-Dispatcher paths. -}
+scheduleService : NodeID -> NodeData -> Job -> ServiceTime.ServiceTime -> SimState -> SimState
+scheduleService nid node job st state =
+    let
+        stamped =
+            { job | history = ( state.clock, ServiceStarted nid job.id ) :: job.history }
+
+        ( duration, seed1 ) =
+            ServiceTime.sample st stamped.size state.seed
+
+        completionTime =
+            addTimes state.clock (EventTime duration)
+
+        busyNode =
+            { node | state = Busy stamped.id completionTime }
+    in
+    { state | seed = seed1 }
+        |> SimState.putJob stamped
+        |> SimState.putNode nid busyNode
+        |> SimState.logEvent (event state.clock (ServiceStarted nid stamped.id))
+        |> SimState.scheduleEvent (event completionTime (ServiceComplete nid stamped.id))
 
 
 -- ── Dispatcher routing ───────────────────────────────────────────────────────
@@ -692,12 +915,7 @@ dispatchRoute topo nid node cfg job state =
             state2 =
                 SimState.putNode nid routedNode state1
         in
-        case Topology.nodeInput nid topo of
-            Just inputQid ->
-                tryPullFromQueue topo nid routedNode inputQid state2
-
-            Nothing ->
-                state2
+        tryPullFromAnyQueue topo nid routedNode state2
 
     else
         -- All output queues full; hold the job and wait for a slot to open
@@ -706,15 +924,42 @@ dispatchRoute topo nid node cfg job state =
 
 -- ── Utility ───────────────────────────────────────────────────────────────────
 
+{-| Pick a priority from a weighted list using a pre-drawn [0,1) roll.
+Weights are normalised to sum to 1.0; negative weights are clamped to 0.
+Falls back to Normal if the list is empty or all weights are zero. -}
+samplePriority : List ( Priority, Float ) -> Float -> Priority
+samplePriority weights roll =
+    let
+        total =
+            List.foldl (\( _, w ) acc -> acc + max 0 w) 0 weights
+    in
+    if total <= 0 then
+        Normal
+    else
+        let
+            go remaining cum =
+                case remaining of
+                    [] ->
+                        Normal
+
+                    ( prio, w ) :: rest ->
+                        let newCum = cum + max 0 w / total
+                        in
+                        if roll < newCum then prio
+                        else go rest newCum
+        in
+        go weights 0
+
+
 -- Exponential inter-arrival sampling for Source nodes (Poisson process).
 -- Service time sampling is handled by ServiceTime.sample.
-sampleExp : Float -> Random.Seed -> ( Int, Random.Seed )
+sampleExp : Float -> Random.Seed -> ( Float, Random.Seed )
 sampleExp rate seed =
     let
         ( u, seed1 ) =
             Random.step (Random.float 0.001 1.0) seed
 
-        ticks =
-            max 1 (round (negate (logBase e u) / max 0.001 rate))
+        gap =
+            max 0.01 (negate (logBase e u) / max 0.001 rate)
     in
-    ( ticks, seed1 )
+    ( gap, seed1 )

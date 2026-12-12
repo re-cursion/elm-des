@@ -32,10 +32,11 @@ type alias SceneObject msg =
 type SceneShape msg
     = Box BoxStyle
     | FlatTile { w : Float, d : Float, fill : String, stroke : String }
+    | FlatPolygon3D { vertices : List { x : Float, z : Float }, fill : String, stroke : String }
     | BillboardSprite { source : SpriteSource, w : Float, h : Float }
     | DirectionalSprite { source : SpriteSource, directions : Int, w : Float, h : Float }
     | Path3D { points : List { x : Float, y : Float, z : Float }, stroke : String, width : Float }
-    | RawSvg (( Float, Float ) -> Svg msg)   -- escape hatch: caller gets screen pos
+    | RawSvg (( Float, Float ) -> Float -> Svg msg)   -- escape hatch: caller gets (screen pos, cam.scale)
 
 
 type alias BoxStyle =
@@ -77,6 +78,9 @@ renderOne cam obj =
         FlatTile { w, d, fill, stroke } ->
             [ renderFlatTile cam obj.pos w d fill stroke ]
 
+        FlatPolygon3D { vertices, fill, stroke } ->
+            [ renderFlatPolygon3D cam obj.pos.y vertices fill stroke ]
+
         BillboardSprite { source, w, h } ->
             [ renderBillboard cam base source w h ]
 
@@ -87,7 +91,7 @@ renderOne cam obj =
             [ renderPath3D cam points stroke width ]
 
         RawSvg fn ->
-            [ fn base ]
+            [ fn base cam.scale ]
 
 
 -- ── Box ───────────────────────────────────────────────────────────────────────
@@ -147,6 +151,29 @@ renderBox cam pos height style =
         top = polygon4 (prj c010) (prj c110) (prj c111) (prj c011) style.topColour
     in
     sortedWalls ++ [ top ]
+
+
+-- ── FlatPolygon3D ─────────────────────────────────────────────────────────────
+
+{-| Arbitrary flat polygon in the XZ plane at height `y`. Vertices are offsets
+from the SceneObject's pos (x, z), projected individually through the camera so
+the polygon rotates correctly with the camera — unlike SVG pattern fills. -}
+renderFlatPolygon3D : Camera -> Float -> List { x : Float, z : Float } -> String -> String -> Svg msg
+renderFlatPolygon3D cam y vertices fill stroke =
+    let
+        ptStr =
+            vertices
+                |> List.map (\v -> Camera.project cam { x = v.x, y = y, z = v.z })
+                |> List.map (\( sx, sy ) -> String.fromFloat sx ++ "," ++ String.fromFloat sy)
+                |> String.join " "
+    in
+    Svg.polygon
+        [ SA.points      ptStr
+        , SA.fill        fill
+        , SA.stroke      stroke
+        , SA.strokeWidth "0.5"
+        ]
+        []
 
 
 -- ── FlatTile ──────────────────────────────────────────────────────────────────

@@ -4,6 +4,7 @@ module Metrics exposing
     , JobMetrics
     , SystemMetrics
     , compute
+    , computeForSweep
     , BusySegment
     , QueueStep
     , Timelines
@@ -12,7 +13,7 @@ module Metrics exposing
 
 import Dict exposing (Dict)
 import Event exposing (EventType(..))
-import EventTime exposing (EventTime, eventTime2Int)
+import EventTime exposing (EventTime, eventTime2Int, eventTimeValue)
 import Id exposing (JobID(..), NodeID(..), QueueID(..))
 import Job exposing (Job)
 import Node exposing (NodeKind(..))
@@ -35,17 +36,17 @@ type alias QueueMetrics =
 
 type alias JobMetrics =
     { jobId       : JobID
-    , cycleTime   : Int   -- ticks from source arrival to sink arrival
-    , serviceTime : Int   -- sum of all service windows
-    , signoffTime : Int   -- sum of all signoff windows
-    , waitTime    : Int   -- cycleTime - serviceTime - signoffTime
+    , cycleTime   : Float   -- time units from source arrival to sink arrival
+    , serviceTime : Float   -- sum of all service windows
+    , signoffTime : Float   -- sum of all signoff windows
+    , waitTime    : Float   -- cycleTime - serviceTime - signoffTime
     }
 
 
 type alias SystemMetrics =
-    { totalTicks   : Int
-    , throughput   : Float     -- completed jobs per tick
-    , cycleTimes   : List Int  -- raw per-job cycle times (for histogram / percentiles)
+    { totalTicks   : Float
+    , throughput   : Float      -- completed jobs per time unit
+    , cycleTimes   : List Float -- raw per-job cycle times (for histogram / percentiles)
     , avgCycleTime : Float
     , p50CycleTime : Float
     , p95CycleTime : Float
@@ -61,7 +62,7 @@ compute : SimState -> SystemMetrics
 compute state =
     let
         totalTicks =
-            eventTime2Int state.clock
+            eventTimeValue state.clock
 
         sourceIds =
             state.nodes
@@ -88,7 +89,7 @@ compute state =
             Dict.foldl
                 (\nid startT hticks ->
                     Dict.update nid
-                        (Just << (+) (totalTicks - startT) << Maybe.withDefault 0)
+                        (Just << (+) (totalTicks - startT) << Maybe.withDefault 0.0)
                         hticks
                 )
                 acc.haltedTicks
@@ -100,10 +101,10 @@ compute state =
                 (\nid _ ->
                     let
                         busy =
-                            Dict.get nid acc.busyTicks |> Maybe.withDefault 0
+                            Dict.get nid acc.busyTicks |> Maybe.withDefault 0.0
 
                         halted =
-                            Dict.get nid closedHaltedTicks |> Maybe.withDefault 0
+                            Dict.get nid closedHaltedTicks |> Maybe.withDefault 0.0
 
                         denom =
                             totalTicks - halted
@@ -113,13 +114,13 @@ compute state =
                     in
                     { utilisation =
                         if denom > 0 then
-                            toFloat busy / toFloat denom
+                            clamp 0.0 1.0 (busy / denom)
                         else
                             0.0
                     , jobsProcessed = processed
                     , avgServiceTime =
                         if processed > 0 then
-                            toFloat busy / toFloat processed
+                            busy / toFloat processed
                         else
                             0.0
                     }
@@ -133,7 +134,7 @@ compute state =
                     { avgLength =
                         if totalTicks > 0 then
                             (Dict.get qid acc.queueTimeSum |> Maybe.withDefault 0.0)
-                                / toFloat totalTicks
+                                / totalTicks
                         else
                             0.0
                     , maxLength =
@@ -153,7 +154,7 @@ compute state =
 
         avgCT =
             if n > 0 then
-                toFloat (List.sum acc.cycleTimes) / toFloat n
+                List.sum acc.cycleTimes / toFloat n
             else
                 0.0
 
@@ -162,13 +163,49 @@ compute state =
                 |> List.map jobMetricsFromJob
     in
     { totalTicks   = totalTicks
-    , throughput   = if totalTicks > 0 then toFloat n / toFloat totalTicks else 0.0
+    , throughput   = if totalTicks > 0 then toFloat n / totalTicks else 0.0
     , cycleTimes   = acc.cycleTimes
     , avgCycleTime = avgCT
-    , p50CycleTime = intPercentile 50 sorted
-    , p95CycleTime = intPercentile 95 sorted
+    , p50CycleTime = floatPercentile 50 sorted
+    , p95CycleTime = floatPercentile 95 sorted
     , nodes        = nodeMetrics
     , queues       = queueMetrics
+    , jobs         = jobMetrics
+    }
+
+
+-- Fast compute for sweep mode: derives throughput and cycle times directly from
+-- completedJobs (no event-log scan). Node/queue metrics are omitted (empty Dicts).
+computeForSweep : SimState -> SystemMetrics
+computeForSweep state =
+    let
+        totalTicks =
+            eventTimeValue state.clock
+
+        jobMetrics =
+            Dict.values state.completedJobs
+                |> List.map jobMetricsFromJob
+
+        n =
+            List.length jobMetrics
+
+        cycleTimes =
+            List.map .cycleTime jobMetrics
+
+        sorted =
+            List.sort cycleTimes
+
+        avgCT =
+            if n > 0 then List.sum cycleTimes / toFloat n else 0.0
+    in
+    { totalTicks   = totalTicks
+    , throughput   = if totalTicks > 0 then toFloat n / totalTicks else 0.0
+    , cycleTimes   = cycleTimes
+    , avgCycleTime = avgCT
+    , p50CycleTime = floatPercentile 50 sorted
+    , p95CycleTime = floatPercentile 95 sorted
+    , nodes        = Dict.empty
+    , queues       = Dict.empty
     , jobs         = jobMetrics
     }
 
@@ -176,18 +213,18 @@ compute state =
 -- ── Accumulator ───────────────────────────────────────────────────────────────
 
 type alias Acc =
-    { jobCreatedAt   : Dict Int Int    -- jid → tick when job entered the system
-    , cycleTimes     : List Int
-    , serviceStartAt : Dict Int Int    -- jid → tick when service started
-    , busyTicks      : Dict Int Int    -- nid → cumulative busy ticks
-    , jobsProcessed  : Dict Int Int    -- nid → completed job count
-    , queueLen       : Dict Int Int    -- qid → current occupancy
-    , queueMaxLen    : Dict Int Int    -- qid → peak occupancy
-    , queueDrops     : Dict Int Int    -- qid → drop count
-    , queueTimeSum   : Dict Int Float  -- qid → Σ(length × dt) for time-average
-    , queueLastTick  : Dict Int Int    -- qid → tick of last length change
-    , haltedStart    : Dict Int Int    -- nid → tick of most recent WorkerHalted
-    , haltedTicks    : Dict Int Int    -- nid → cumulative halted ticks
+    { jobCreatedAt   : Dict Int Float    -- jid → time when job entered the system
+    , cycleTimes     : List Float
+    , serviceStartAt : Dict Int Float    -- jid → time when service started
+    , busyTicks      : Dict Int Float    -- nid → cumulative busy time
+    , jobsProcessed  : Dict Int Int      -- nid → completed job count
+    , queueLen       : Dict Int Int      -- qid → current occupancy
+    , queueMaxLen    : Dict Int Int      -- qid → peak occupancy
+    , queueDrops     : Dict Int Int      -- qid → drop count
+    , queueTimeSum   : Dict Int Float    -- qid → Σ(length × dt) for time-average
+    , queueLastTick  : Dict Int Float    -- qid → time of last length change
+    , haltedStart    : Dict Int Float    -- nid → time of most recent WorkerHalted
+    , haltedTicks    : Dict Int Float    -- nid → cumulative halted time
     }
 
 
@@ -206,13 +243,14 @@ emptyAcc =
     , haltedStart    = Dict.empty
     , haltedTicks    = Dict.empty
     }
+-- (all Dicts default to empty; zero-value defaults use 0.0 for Float fields)
 
 
 step : List Int -> List Int -> Event.Event -> Acc -> Acc
 step sourceIds sinkIds evt acc =
     let
         t =
-            eventTime2Int evt.time
+            eventTimeValue evt.time
     in
     case evt.kind of
         JobArrived (NodeID nid) (JobID jid) ->
@@ -242,7 +280,7 @@ step sourceIds sinkIds evt acc =
             in
             { acc
                 | busyTicks =
-                    Dict.update nid (Just << (+) duration << Maybe.withDefault 0) acc.busyTicks
+                    Dict.update nid (Just << (+) duration << Maybe.withDefault 0.0) acc.busyTicks
                 , jobsProcessed =
                     Dict.update nid (Just << (+) 1 << Maybe.withDefault 0) acc.jobsProcessed
                 , serviceStartAt =
@@ -274,7 +312,7 @@ step sourceIds sinkIds evt acc =
                         | haltedStart = Dict.remove nid acc.haltedStart
                         , haltedTicks =
                             Dict.update nid
-                                (Just << (+) (t - startT) << Maybe.withDefault 0)
+                                (Just << (+) (t - startT) << Maybe.withDefault 0.0)
                                 acc.haltedTicks
                     }
 
@@ -283,14 +321,14 @@ step sourceIds sinkIds evt acc =
 
 
 -- Update queue length by `delta`, recording time-weighted sum for average.
-updateQueue : Int -> Int -> Int -> Acc -> Acc
+updateQueue : Int -> Int -> Float -> Acc -> Acc
 updateQueue qid delta t acc =
     let
         prevLen =
             Dict.get qid acc.queueLen |> Maybe.withDefault 0
 
         prevTick =
-            Dict.get qid acc.queueLastTick |> Maybe.withDefault 0
+            Dict.get qid acc.queueLastTick |> Maybe.withDefault 0.0
 
         dt =
             t - prevTick
@@ -300,7 +338,7 @@ updateQueue qid delta t acc =
 
         newTimeSum =
             (Dict.get qid acc.queueTimeSum |> Maybe.withDefault 0.0)
-                + toFloat prevLen * toFloat dt
+                + toFloat prevLen * dt
 
         newMax =
             max newLen (Dict.get qid acc.queueMaxLen |> Maybe.withDefault 0)
@@ -433,7 +471,7 @@ jobMetricsFromJob : Job -> JobMetrics
 jobMetricsFromJob job =
     let
         arrivedTick =
-            eventTime2Int job.arrivedAt
+            eventTimeValue job.arrivedAt
 
         -- history is newest-first; find the sink arrival (last JobArrived = first in list that matches)
         sinkTick =
@@ -441,7 +479,7 @@ jobMetricsFromJob job =
                 |> List.filterMap
                     (\( t, kind ) ->
                         case kind of
-                            JobArrived _ _ -> Just (eventTime2Int t)
+                            JobArrived _ _ -> Just (eventTimeValue t)
                             _              -> Nothing
                     )
                 |> List.head
@@ -482,12 +520,12 @@ jobMetricsFromJob job =
     , cycleTime   = cycleTime
     , serviceTime = serviceTime
     , signoffTime = signoffTime
-    , waitTime    = max 0 (cycleTime - serviceTime - signoffTime)
+    , waitTime    = max 0.0 (cycleTime - serviceTime - signoffTime)
     }
 
 
 -- Sum durations of matched open/close event pairs.
-computeWindowSum : (EventType -> Bool) -> (EventType -> Bool) -> List ( EventTime, EventType ) -> Int
+computeWindowSum : (EventType -> Bool) -> (EventType -> Bool) -> List ( EventTime, EventType ) -> Float
 computeWindowSum isOpen isClose history =
     let
         go events openAt total =
@@ -497,12 +535,12 @@ computeWindowSum isOpen isClose history =
 
                 ( t, kind ) :: rest ->
                     if isOpen kind then
-                        go rest (Just (eventTime2Int t)) total
+                        go rest (Just (eventTimeValue t)) total
 
                     else if isClose kind then
                         case openAt of
                             Just startT ->
-                                go rest Nothing (total + eventTime2Int t - startT)
+                                go rest Nothing (total + eventTimeValue t - startT)
 
                             Nothing ->
                                 go rest Nothing total
@@ -510,13 +548,13 @@ computeWindowSum isOpen isClose history =
                     else
                         go rest openAt total
     in
-    go history Nothing 0
+    go history Nothing 0.0
 
 
 -- ── Statistics helpers ────────────────────────────────────────────────────────
 
-intPercentile : Int -> List Int -> Float
-intPercentile p sorted =
+floatPercentile : Int -> List Float -> Float
+floatPercentile p sorted =
     let
         n =
             List.length sorted
@@ -531,5 +569,4 @@ intPercentile p sorted =
         sorted
             |> List.drop idx
             |> List.head
-            |> Maybe.withDefault 0
-            |> toFloat
+            |> Maybe.withDefault 0.0

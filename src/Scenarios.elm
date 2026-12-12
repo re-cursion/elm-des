@@ -3,6 +3,9 @@ module Scenarios exposing
     , twoParallel
     , threePipeline
     , belterShipyard
+    , supermarket
+    , softwareTeam
+    , emergencyDept
     )
 
 {-| Bundled scenario JSON strings.
@@ -45,8 +48,8 @@ singleWorker =
     { "from": "queue:2", "to": "node:3"  }
   ],
   "scheduledEvents": [
-    { "at": 150, "kind": "boss-meeting", "duration": 20, "label": "Interrupt 1" },
-    { "at": 350, "kind": "boss-meeting", "duration": 20, "label": "Interrupt 2" }
+    { "at": 150, "kind": "interrupt", "duration": 20, "label": "Interrupt 1" },
+    { "at": 350, "kind": "interrupt", "duration": 20, "label": "Interrupt 2" }
   ]
 }"""
 
@@ -98,8 +101,8 @@ twoParallel =
       "serviceTime": { "kind": "deterministic", "ticks": 5 } }
   ],
   "scheduledEvents": [
-    { "at": 150, "kind": "boss-meeting", "duration": 20, "label": "Interrupt 1" },
-    { "at": 350, "kind": "boss-meeting", "duration": 20, "label": "Interrupt 2" }
+    { "at": 150, "kind": "interrupt", "duration": 20, "label": "Interrupt 1" },
+    { "at": 350, "kind": "interrupt", "duration": 20, "label": "Interrupt 2" }
   ]
 }"""
 
@@ -146,8 +149,8 @@ threePipeline =
     { "from": "queue:4", "to": "node:5"  }
   ],
   "scheduledEvents": [
-    { "at": 150, "kind": "boss-meeting", "duration": 20, "label": "Interrupt 1" },
-    { "at": 350, "kind": "boss-meeting", "duration": 20, "label": "Interrupt 2" }
+    { "at": 150, "kind": "interrupt", "duration": 20, "label": "Interrupt 1" },
+    { "at": 350, "kind": "interrupt", "duration": 20, "label": "Interrupt 2" }
   ]
 }"""
 
@@ -209,7 +212,258 @@ belterShipyard =
     { "from": "queue:5", "to": "node:6"  }
   ],
   "scheduledEvents": [
-    { "at": 200, "kind": "boss-meeting", "duration": 35, "label": "Bosmang All-Hands" },
-    { "at": 500, "kind": "boss-meeting", "duration": 25, "label": "Safety Briefing" }
+    { "at": 200, "kind": "interrupt", "duration": 35, "label": "Bosmang All-Hands" },
+    { "at": 500, "kind": "interrupt", "duration": 25, "label": "Safety Briefing" }
+  ]
+}"""
+
+
+-- Supermarket checkout.
+-- Mechanic: priority-FIFO shared queue (basket-only customers go first),
+-- ShortestQueue dispatcher routes to 2 staffed cashiers + 1 self-checkout,
+-- shift-change interrupt drains the store mid-simulation.
+supermarket : String
+supermarket =
+    """{
+  "meta": {
+    "id": "supermarket",
+    "title": "Busy Supermarket — Checkout",
+    "theme": "plain",
+    "seed": 7,
+    "speed": 8
+  },
+  "nodes": [
+    { "id": 1, "kind": "source",
+      "label": "Shoppers", "x": 70, "y": 200, "h": 1.0,
+      "arrivalRate": 0.50,
+      "priorityWeights": [
+        { "priority": "high",   "weight": 0.25 },
+        { "priority": "normal", "weight": 0.65 },
+        { "priority": "low",    "weight": 0.10 }
+      ] },
+    { "id": 2, "kind": "dispatcher",
+      "label": "Checkout Manager", "x": 280, "y": 200, "h": 1.1,
+      "rule": "shortest-queue",
+      "serviceTime": { "kind": "deterministic", "ticks": 1 } },
+    { "id": 3, "kind": "worker",
+      "label": "Cashier 1", "x": 530, "y": 80, "h": 1.0,
+      "serviceTime": { "kind": "log-normal", "mu": 1.4, "sigma": 0.4 },
+      "preemptive": false },
+    { "id": 4, "kind": "worker",
+      "label": "Cashier 2", "x": 530, "y": 200, "h": 1.0,
+      "serviceTime": { "kind": "log-normal", "mu": 1.2, "sigma": 0.3 },
+      "preemptive": false },
+    { "id": 5, "kind": "worker",
+      "label": "Self-Checkout", "x": 530, "y": 320, "h": 0.8,
+      "serviceTime": { "kind": "log-normal", "mu": 1.9, "sigma": 0.5 },
+      "preemptive": false },
+    { "id": 6, "kind": "sink",
+      "label": "Exit", "x": 750, "y": 200, "h": 1.0 },
+    { "id": 7, "kind": "interrupt",
+      "label": "Shift Change", "x": 280, "y": 50, "h": 0.5 }
+  ],
+  "queues": [
+    { "id": 1, "label": "Checkout Queue", "x": 170, "y": 200, "h": 0.4,
+      "capacity": 12, "discipline": "priority-fifo", "overflow": "block" },
+    { "id": 2, "label": "Lane 1",         "x": 405, "y": 80,  "h": 0.4,
+      "capacity": 3,  "discipline": "fifo",          "overflow": "block" },
+    { "id": 3, "label": "Lane 2",         "x": 405, "y": 200, "h": 0.4,
+      "capacity": 3,  "discipline": "fifo",          "overflow": "block" },
+    { "id": 4, "label": "Self-Checkout",  "x": 405, "y": 320, "h": 0.4,
+      "capacity": 4,  "discipline": "fifo",          "overflow": "block" },
+    { "id": 5, "label": "Exit",           "x": 650, "y": 200, "h": 0.4,
+      "capacity": 8,  "discipline": "fifo",          "overflow": "block" }
+  ],
+  "edges": [
+    { "from": "node:1",  "to": "queue:1" },
+    { "from": "queue:1", "to": "node:2"  },
+    { "from": "node:2",  "to": "queue:2" },
+    { "from": "node:2",  "to": "queue:3" },
+    { "from": "node:2",  "to": "queue:4" },
+    { "from": "queue:2", "to": "node:3"  },
+    { "from": "queue:3", "to": "node:4"  },
+    { "from": "queue:4", "to": "node:5"  },
+    { "from": "node:3",  "to": "queue:5" },
+    { "from": "node:4",  "to": "queue:5" },
+    { "from": "node:5",  "to": "queue:5" },
+    { "from": "queue:5", "to": "node:6"  }
+  ],
+  "scheduledEvents": [
+    { "at": 180, "kind": "interrupt", "duration": 20, "label": "Shift Change" },
+    { "at": 420, "kind": "interrupt", "duration": 15, "label": "Inventory Count" }
+  ]
+}"""
+
+
+-- Software team sprint board.
+-- Mechanic: two-stage pipeline. Tech lead dispatches to devs (stage 1);
+-- all finished work feeds a single code-reviewer who is the deliberate
+-- bottleneck (ρ ≈ 0.95). Sprint-planning interrupt shows the whole team
+-- stopping and the PR queue draining while reviews pile up on resume.
+softwareTeam : String
+softwareTeam =
+    """{
+  "meta": {
+    "id": "software-team",
+    "title": "Software Team — Sprint Board",
+    "theme": "plain",
+    "seed": 13,
+    "speed": 6
+  },
+  "nodes": [
+    { "id": 1, "kind": "source",
+      "label": "Backlog", "x": 60, "y": 200, "h": 1.0,
+      "arrivalRate": 0.25,
+      "priorityWeights": [
+        { "priority": "critical", "weight": 0.05 },
+        { "priority": "high",     "weight": 0.25 },
+        { "priority": "normal",   "weight": 0.55 },
+        { "priority": "low",      "weight": 0.15 }
+      ] },
+    { "id": 2, "kind": "dispatcher",
+      "label": "Tech Lead", "x": 250, "y": 200, "h": 1.2,
+      "rule": "shortest-queue",
+      "serviceTime": { "kind": "deterministic", "ticks": 3 } },
+    { "id": 3, "kind": "worker",
+      "label": "Dev A", "x": 460, "y": 80, "h": 1.0,
+      "serviceTime": { "kind": "log-normal", "mu": 1.8, "sigma": 0.5 },
+      "preemptive": true },
+    { "id": 4, "kind": "worker",
+      "label": "Dev B", "x": 460, "y": 200, "h": 1.0,
+      "serviceTime": { "kind": "log-normal", "mu": 1.7, "sigma": 0.4 },
+      "preemptive": true },
+    { "id": 5, "kind": "worker",
+      "label": "Dev C", "x": 460, "y": 320, "h": 0.9,
+      "serviceTime": { "kind": "log-normal", "mu": 2.2, "sigma": 0.6 },
+      "preemptive": false },
+    { "id": 6, "kind": "worker",
+      "label": "Code Review", "x": 670, "y": 200, "h": 1.1,
+      "serviceTime": { "kind": "log-normal", "mu": 1.4, "sigma": 0.5 },
+      "preemptive": false },
+    { "id": 7, "kind": "sink",
+      "label": "Shipped", "x": 860, "y": 200, "h": 1.0 },
+    { "id": 8, "kind": "interrupt",
+      "label": "Sprint Planning", "x": 250, "y": 50, "h": 0.5 }
+  ],
+  "queues": [
+    { "id": 1, "label": "Sprint Queue", "x": 155, "y": 200, "h": 0.4,
+      "capacity": 10, "discipline": "priority-fifo", "overflow": "block" },
+    { "id": 2, "label": "Dev A Work",   "x": 358, "y": 80,  "h": 0.4,
+      "capacity": 2,  "discipline": "fifo",          "overflow": "block" },
+    { "id": 3, "label": "Dev B Work",   "x": 358, "y": 200, "h": 0.4,
+      "capacity": 2,  "discipline": "fifo",          "overflow": "block" },
+    { "id": 4, "label": "Dev C Work",   "x": 358, "y": 320, "h": 0.4,
+      "capacity": 2,  "discipline": "fifo",          "overflow": "block" },
+    { "id": 5, "label": "PR Queue",     "x": 565, "y": 200, "h": 0.4,
+      "capacity": 8,  "discipline": "priority-fifo", "overflow": "block" },
+    { "id": 6, "label": "Done",         "x": 765, "y": 200, "h": 0.4,
+      "capacity": 4,  "discipline": "fifo",          "overflow": "block" }
+  ],
+  "edges": [
+    { "from": "node:1",  "to": "queue:1" },
+    { "from": "queue:1", "to": "node:2"  },
+    { "from": "node:2",  "to": "queue:2" },
+    { "from": "node:2",  "to": "queue:3" },
+    { "from": "node:2",  "to": "queue:4" },
+    { "from": "queue:2", "to": "node:3"  },
+    { "from": "queue:3", "to": "node:4"  },
+    { "from": "queue:4", "to": "node:5"  },
+    { "from": "node:3",  "to": "queue:5" },
+    { "from": "node:4",  "to": "queue:5" },
+    { "from": "node:5",  "to": "queue:5" },
+    { "from": "queue:5", "to": "node:6"  },
+    { "from": "node:6",  "to": "queue:6" },
+    { "from": "queue:6", "to": "node:7"  }
+  ],
+  "scheduledEvents": [
+    { "at": 200, "kind": "interrupt", "duration": 30, "label": "Sprint Planning" },
+    { "at": 480, "kind": "interrupt", "duration": 20, "label": "Retrospective" }
+  ]
+}"""
+
+
+-- Hospital emergency department.
+-- Mechanic: triage worker (fast single filter) → dispatcher routes to
+-- two ER doctors + one GP. ER doctors are preemptive so Critical patients
+-- can bump a Normal patient mid-treatment. Mass-casualty interrupt floods
+-- the system while staff are otherwise occupied.
+emergencyDept : String
+emergencyDept =
+    """{
+  "meta": {
+    "id": "emergency-dept",
+    "title": "Hospital Emergency Department",
+    "theme": "plain",
+    "seed": 19,
+    "speed": 8
+  },
+  "nodes": [
+    { "id": 1, "kind": "source",
+      "label": "Admissions", "x": 70, "y": 200, "h": 1.0,
+      "arrivalRate": 0.30,
+      "priorityWeights": [
+        { "priority": "critical", "weight": 0.10 },
+        { "priority": "high",     "weight": 0.25 },
+        { "priority": "normal",   "weight": 0.45 },
+        { "priority": "low",      "weight": 0.20 }
+      ] },
+    { "id": 2, "kind": "worker",
+      "label": "Triage Nurse", "x": 240, "y": 200, "h": 1.0,
+      "serviceTime": { "kind": "log-normal", "mu": 0.5, "sigma": 0.3 },
+      "preemptive": true },
+    { "id": 3, "kind": "dispatcher",
+      "label": "Charge Nurse", "x": 420, "y": 200, "h": 1.1,
+      "rule": "shortest-queue",
+      "serviceTime": { "kind": "deterministic", "ticks": 1 } },
+    { "id": 4, "kind": "worker",
+      "label": "ER Doctor A", "x": 630, "y": 90, "h": 1.2,
+      "serviceTime": { "kind": "log-normal", "mu": 2.2, "sigma": 0.6 },
+      "preemptive": true },
+    { "id": 5, "kind": "worker",
+      "label": "ER Doctor B", "x": 630, "y": 210, "h": 1.2,
+      "serviceTime": { "kind": "log-normal", "mu": 2.2, "sigma": 0.6 },
+      "preemptive": true },
+    { "id": 6, "kind": "worker",
+      "label": "GP On-Call", "x": 630, "y": 330, "h": 1.0,
+      "serviceTime": { "kind": "log-normal", "mu": 1.6, "sigma": 0.4 },
+      "preemptive": false },
+    { "id": 7, "kind": "sink",
+      "label": "Discharged", "x": 830, "y": 200, "h": 1.0 },
+    { "id": 8, "kind": "interrupt",
+      "label": "Mass Casualty", "x": 240, "y": 50, "h": 0.5 }
+  ],
+  "queues": [
+    { "id": 1, "label": "Waiting Room", "x": 155, "y": 200, "h": 0.4,
+      "capacity": 10, "discipline": "priority-fifo", "overflow": "drop-lowest-priority" },
+    { "id": 2, "label": "Post-Triage",  "x": 330, "y": 200, "h": 0.4,
+      "capacity": 6,  "discipline": "priority-fifo", "overflow": "block" },
+    { "id": 3, "label": "Bay A",        "x": 525, "y": 90,  "h": 0.4,
+      "capacity": 2,  "discipline": "priority-fifo", "overflow": "block" },
+    { "id": 4, "label": "Bay B",        "x": 525, "y": 210, "h": 0.4,
+      "capacity": 2,  "discipline": "priority-fifo", "overflow": "block" },
+    { "id": 5, "label": "GP Queue",     "x": 525, "y": 330, "h": 0.4,
+      "capacity": 3,  "discipline": "priority-fifo", "overflow": "block" },
+    { "id": 6, "label": "Discharge",    "x": 735, "y": 200, "h": 0.4,
+      "capacity": 6,  "discipline": "fifo",          "overflow": "block" }
+  ],
+  "edges": [
+    { "from": "node:1",  "to": "queue:1" },
+    { "from": "queue:1", "to": "node:2"  },
+    { "from": "node:2",  "to": "queue:2" },
+    { "from": "queue:2", "to": "node:3"  },
+    { "from": "node:3",  "to": "queue:3" },
+    { "from": "node:3",  "to": "queue:4" },
+    { "from": "node:3",  "to": "queue:5" },
+    { "from": "queue:3", "to": "node:4"  },
+    { "from": "queue:4", "to": "node:5"  },
+    { "from": "queue:5", "to": "node:6"  },
+    { "from": "node:4",  "to": "queue:6" },
+    { "from": "node:5",  "to": "queue:6" },
+    { "from": "node:6",  "to": "queue:6" },
+    { "from": "queue:6", "to": "node:7"  }
+  ],
+  "scheduledEvents": [
+    { "at": 150, "kind": "interrupt", "duration": 15, "label": "Shift Handover" },
+    { "at": 380, "kind": "interrupt", "duration": 40, "label": "Mass Casualty Event" }
   ]
 }"""

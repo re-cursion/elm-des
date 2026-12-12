@@ -30,31 +30,41 @@ import Random
 
 
 type alias SimState =
-    { nodes         : Dict Int NodeData
-    , queues        : Dict Int Queue
-    , locks         : Dict String LockState
-    , jobs          : Dict Int Job      -- active jobs (in queues or being processed)
-    , completedJobs : Dict Int Job      -- jobs that reached the Sink (history preserved)
-    , seed          : Random.Seed
-    , clock         : EventTime
-    , eventQueue    : List Event        -- sorted ascending by time
-    , eventLog      : List Event        -- full history, newest first
-    , nextID        : Int               -- counter for JobID generation
+    { nodes                    : Dict Int NodeData
+    , queues                   : Dict Int Queue
+    , locks                    : Dict String LockState
+    , jobs                     : Dict Int Job      -- active jobs (in queues or being processed)
+    , completedJobs            : Dict Int Job      -- jobs that reached the Sink (history preserved)
+    , seed                     : Random.Seed
+    , clock                    : EventTime
+    , eventQueue               : List Event        -- sorted ascending by time
+    , eventLog                 : List Event        -- full history, newest first
+    , nextID                   : Int               -- counter for JobID generation
+    , gracefulInterruptDuration : Maybe Int        -- set while a graceful interrupt is pending
+    , logEvents                : Bool              -- False skips event log (for sweep mode)
+    , stochasticMeeting        : Maybe { meanInterval : Float, meanDuration : Float, grip : Float }
+                                                   -- if set, meetings recur at seed-driven random intervals/durations
+                                                   -- grip 0..1: how strongly ongoing work delays the meeting (strangle)
+    , meetingGather            : Maybe Float       -- Just dur while a meeting is assembling; dur = sampled meeting length
     }
 
 
 init : Random.Seed -> SimState
 init seed =
-    { nodes         = Dict.empty
-    , queues        = Dict.empty
-    , locks         = Dict.empty
-    , jobs          = Dict.empty
-    , completedJobs = Dict.empty
-    , seed          = seed
-    , clock         = EventTime 0
-    , eventQueue    = []
-    , eventLog      = []
-    , nextID        = 1
+    { nodes                     = Dict.empty
+    , queues                    = Dict.empty
+    , locks                     = Dict.empty
+    , jobs                      = Dict.empty
+    , completedJobs             = Dict.empty
+    , seed                      = seed
+    , clock                     = EventTime 0
+    , eventQueue                = []
+    , eventLog                  = []
+    , nextID                    = 1
+    , gracefulInterruptDuration = Nothing
+    , logEvents                 = True
+    , stochasticMeeting         = Nothing
+    , meetingGather             = Nothing
     }
 
 
@@ -135,7 +145,10 @@ completeJob job state =
 
 logEvent : Event -> SimState -> SimState
 logEvent evt state =
-    { state | eventLog = evt :: state.eventLog }
+    if state.logEvents then
+        { state | eventLog = evt :: state.eventLog }
+    else
+        state
 
 
 scheduleEvent : Event -> SimState -> SimState

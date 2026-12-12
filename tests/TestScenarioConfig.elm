@@ -82,7 +82,7 @@ parallelJson =
           "serviceTime": { "kind": "deterministic", "ticks": 3 } }
       ],
       "scheduledEvents": [
-        { "at": 50, "kind": "boss-meeting", "duration": 10, "label": "Stand-up" }
+        { "at": 50, "kind": "interrupt", "duration": 10, "label": "Stand-up" }
       ]
     }
     """

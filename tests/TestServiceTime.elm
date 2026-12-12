@@ -1,10 +1,10 @@
 module TestServiceTime exposing (suite)
 
 import Expect
-import Fuzz exposing (floatRange, intRange)
+import Fuzz exposing (floatRange)
 import Random
 import ServiceTime exposing (ServiceTime(..), sample)
-import Test exposing (Test, describe, fuzz, fuzz2, test)
+import Test exposing (Test, describe, fuzz, test)
 
 
 seed0 : Random.Seed
@@ -12,8 +12,8 @@ seed0 =
     Random.initialSeed 42
 
 
--- Draw N samples and return the list of tick values.
-samples : Int -> ServiceTime -> Float -> List Int
+-- Draw N samples and return the list of durations.
+samples : Int -> ServiceTime -> Float -> List Float
 samples n st size =
     List.foldl
         (\_ ( acc, s ) ->
@@ -31,35 +31,35 @@ samples n st size =
 suite : Test
 suite =
     describe "ServiceTime"
-        [ describe "all variants return at least 1 tick"
+        [ describe "all variants return at least 0.01"
             [ test "Exponential" <|
                 \_ ->
                     samples 200 (Exponential 1.0) 1.0
-                        |> List.all (\t -> t >= 1)
+                        |> List.all (\t -> t >= 0.01)
                         |> Expect.equal True
 
             , test "LogNormal" <|
                 \_ ->
                     samples 200 (LogNormal 1.0 0.5) 1.0
-                        |> List.all (\t -> t >= 1)
+                        |> List.all (\t -> t >= 0.01)
                         |> Expect.equal True
 
             , test "Erlang" <|
                 \_ ->
                     samples 200 (Erlang 3 1.0) 1.0
-                        |> List.all (\t -> t >= 1)
+                        |> List.all (\t -> t >= 0.01)
                         |> Expect.equal True
 
             , test "Deterministic" <|
                 \_ ->
                     samples 20 (Deterministic 5) 1.0
-                        |> List.all (\t -> t >= 1)
+                        |> List.all (\t -> t >= 0.01)
                         |> Expect.equal True
 
             , test "Uniform" <|
                 \_ ->
                     samples 200 (Uniform 2 8) 1.0
-                        |> List.all (\t -> t >= 1)
+                        |> List.all (\t -> t >= 0.01)
                         |> Expect.equal True
             ]
 
@@ -67,13 +67,13 @@ suite =
             [ test "size=1.0" <|
                 \_ ->
                     samples 20 (Deterministic 7) 1.0
-                        |> List.all (\t -> t == 7)
+                        |> List.all (\t -> t == 7.0)
                         |> Expect.equal True
 
-            , test "size=2.0 doubles the ticks" <|
+            , test "size=2.0 doubles the duration" <|
                 \_ ->
                     samples 20 (Deterministic 5) 2.0
-                        |> List.all (\t -> t == 10)
+                        |> List.all (\t -> t == 10.0)
                         |> Expect.equal True
             ]
 
@@ -81,7 +81,7 @@ suite =
             [ test "all samples in [2, 8]" <|
                 \_ ->
                     samples 300 (Uniform 2 8) 1.0
-                        |> List.all (\t -> t >= 2 && t <= 8)
+                        |> List.all (\t -> t >= 2.0 && t <= 8.0)
                         |> Expect.equal True
             ]
 
@@ -93,7 +93,7 @@ suite =
                             500
 
                         mean ts =
-                            toFloat (List.sum ts) / toFloat (List.length ts)
+                            List.sum ts / toFloat (List.length ts)
 
                         m1 =
                             mean (samples n (Exponential 0.5) 1.0)
@@ -107,19 +107,19 @@ suite =
             , test "size=0.5 halves Deterministic" <|
                 \_ ->
                     samples 10 (Deterministic 10) 0.5
-                        |> List.all (\t -> t == 5)
+                        |> List.all (\t -> t == 5.0)
                         |> Expect.equal True
 
-            , fuzz (floatRange 0.1 5.0) "Deterministic 10 * size rounds correctly" <|
+            , fuzz (floatRange 0.1 5.0) "Deterministic 10 * size is exact" <|
                 \sz ->
                     let
                         expected =
-                            max 1 (round (10.0 * sz))
+                            max 0.01 (10.0 * sz)
                     in
                     samples 1 (Deterministic 10) sz
                         |> List.head
-                        |> Maybe.withDefault 0
-                        |> Expect.equal expected
+                        |> Maybe.withDefault 0.0
+                        |> Expect.within (Expect.Absolute 0.0001) expected
             ]
 
         , describe "LogNormal samples are always positive"
@@ -138,7 +138,7 @@ suite =
                             400
 
                         mean ts =
-                            toFloat (List.sum ts) / toFloat (List.length ts)
+                            List.sum ts / toFloat (List.length ts)
 
                         m1 =
                             mean (samples n (Erlang 1 1.0) 1.0)

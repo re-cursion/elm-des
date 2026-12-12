@@ -63,8 +63,11 @@ type alias JobAnim =
     , y         : Float
     , tx        : Float
     , ty        : Float
-    , waypoints : List ( Float, Float )
+    , waypoints : List ( Float, Float, Float )  -- (pixelX, pixelZ, worldY)
     , priority  : Priority
+    , segYFrom  : Float   -- world Y at current segment start (for arc height)
+    , segYTo    : Float   -- world Y at current segment end
+    , segDist   : Float   -- total XZ pixel distance of current segment
     }
 
 
@@ -84,10 +87,13 @@ type alias Model =
     , playback    : PlaybackMode
     , renderMode  : RenderMode
     , camera      : Camera
-    , drag        : Maybe { x : Float, y : Float }
+    , drag        : Maybe { x : Float, y : Float, pan : Bool }
     , accumulator : Float
     , checkpoints : List SimState
     , jobAnims    : Dict Int JobAnim
+    , dropFlash   : Dict Int Float   -- QueueID → seconds of red flash remaining
+    , nodeFlash   : Dict Int Float   -- NodeID  → seconds of gate-arch flash remaining
+    , preemptFlash : Dict Int Float  -- NodeID  → seconds of preemption-ring flash remaining
     }
 
 
@@ -107,7 +113,7 @@ type Msg
     | TiltCamera Float
     | ZoomCamera Float
     | ResetCamera
-    | DragStart Float Float
+    | DragStart Bool Float Float
     | DragMove Float Float
     | DragEnd
     | WheelZoom Float
@@ -138,6 +144,9 @@ init cfg =
       , accumulator = 0
       , checkpoints = []
       , jobAnims    = Dict.empty
+      , dropFlash    = Dict.empty
+      , nodeFlash    = Dict.empty
+      , preemptFlash = Dict.empty
       }
     , Cmd.none
     )
@@ -234,6 +243,9 @@ update msg model =
                 , drag        = Nothing
                 , accumulator = 0
                 , jobAnims    = Dict.empty
+                , dropFlash    = Dict.empty
+                , nodeFlash    = Dict.empty
+                , preemptFlash = Dict.empty
               }
             , Cmd.none
             )
@@ -284,8 +296,8 @@ update msg model =
         ResetCamera ->
             ( { model | camera = isoCamera model.layout }, Cmd.none )
 
-        DragStart x y ->
-            ( { model | drag = Just { x = x, y = y } }, Cmd.none )
+        DragStart shift x y ->
+            ( { model | drag = Just { x = x, y = y, pan = shift } }, Cmd.none )
 
         DragMove x y ->
             case model.drag of
@@ -296,13 +308,19 @@ update msg model =
                     let
                         dx = x - last.x
                         dy = y - last.y
+                        cam = model.camera
+                        newCamera =
+                            if last.pan then
+                                let ( ox, oy ) = cam.origin
+                                in { cam | origin = ( ox + dx, oy + dy ) }
+                            else
+                                cam
+                                    |> Camera.spin (dx * (pi / 300))
+                                    |> Camera.tilt (-dy * (pi / 500))
                     in
                     ( { model
-                        | camera =
-                            model.camera
-                                |> Camera.spin (dx * (pi / 300))
-                                |> Camera.tilt (-dy * (pi / 500))
-                        , drag = Just { x = x, y = y }
+                        | camera = newCamera
+                        , drag = Just { last | x = x, y = y }
                       }
                     , Cmd.none
                     )
@@ -332,7 +350,7 @@ update msg model =
                                 |> Maybe.withDefault model.simState
 
                         newState =
-                            Engine.advanceUntil (EventTime t) model.topo nearest
+                            Engine.advanceUntil (EventTime (toFloat t)) model.topo nearest
                     in
                     ( { model | simState = newState, playback = Stopped, jobAnims = Dict.empty }
                     , Cmd.none
@@ -345,14 +363,13 @@ update msg model =
 
                 Playing n ->
                     if n >= maxAnimatedSpeed then
-                        -- Advance a large but bounded window per frame so the JS
-                        -- thread is never blocked long enough to swallow input events.
+                        -- Cap at 500 events per frame so the JS thread stays responsive.
                         let
                             fastDeadline =
                                 addTimes model.simState.clock (EventTime 5000)
 
                             fastState =
-                                Engine.advanceUntil fastDeadline model.topo model.simState
+                                Engine.advanceUntilCapped 500 fastDeadline model.topo model.simState
                         in
                         ( { model
                             | simState    = fastState
@@ -376,7 +393,7 @@ update msg model =
                             newState =
                                 if simUnits > 0 then
                                     Engine.advanceUntil
-                                        (addTimes model.simState.clock (EventTime simUnits))
+                                        (addTimes model.simState.clock (EventTime (toFloat simUnits)))
                                         model.topo
                                         model.simState
                                 else
@@ -399,12 +416,88 @@ update msg model =
                                     []
 
                             newAnims =
-                                stepJobAnims (1.0 / 60.0) n model.layout newState newEventsChron model.jobAnims
+                                stepJobAnims (1.0 / 60.0) n model.layout model.config newState newEventsChron model.jobAnims
+
+                            -- Detect events this tick that trigger flash timers,
+                            -- then decay all existing timers by dt.
+                            dt = 1.0 / 60.0
+
+                            -- Queue drop flash
+                            flashFromDrops =
+                                newEventsChron
+                                    |> List.filterMap
+                                        (\ev ->
+                                            case ev.kind of
+                                                JobDropped (QueueID qid) _ -> Just qid
+                                                _                          -> Nothing
+                                        )
+                                    |> List.foldl (\qid d -> Dict.insert qid 0.6 d) model.dropFlash
+
+                            newDropFlash =
+                                Dict.map (\_ t -> t - dt) flashFromDrops
+                                    |> Dict.filter (\_ t -> t > 0)
+
+                            -- Gate-arch flash: source nodes on new arrivals, sink on departures.
+                            sourceIds =
+                                model.config.nodes
+                                    |> List.filterMap
+                                        (\ns ->
+                                            case ns.kind of
+                                                ScenarioConfig.SourceSpec _ -> Just ns.id
+                                                _                           -> Nothing
+                                        )
+
+                            sinkIds =
+                                model.config.nodes
+                                    |> List.filterMap
+                                        (\ns ->
+                                            case ns.kind of
+                                                ScenarioConfig.SinkSpec -> Just ns.id
+                                                _                       -> Nothing
+                                        )
+
+                            flashFromArrivals =
+                                newEventsChron
+                                    |> List.filterMap
+                                        (\ev ->
+                                            case ev.kind of
+                                                JobArrived (NodeID nid) _ ->
+                                                    if List.member nid sourceIds || List.member nid sinkIds then
+                                                        Just nid
+                                                    else
+                                                        Nothing
+                                                _ ->
+                                                    Nothing
+                                        )
+                                    |> List.foldl (\nid d -> Dict.insert nid 0.5 d) model.nodeFlash
+
+                            newNodeFlash =
+                                Dict.map (\_ t -> t - dt) flashFromArrivals
+                                    |> Dict.filter (\_ t -> t > 0)
+
+                            -- Preemption ring: orange flash on the dock that was
+                            -- interrupted (warship bumping a freighter mid-service).
+                            flashFromPreempts =
+                                newEventsChron
+                                    |> List.filterMap
+                                        (\ev ->
+                                            case ev.kind of
+                                                ServicePreempted (NodeID nid) _ -> Just nid
+                                                _                               -> Nothing
+                                        )
+                                    |> List.foldl (\nid d -> Dict.insert nid 0.7 d) model.preemptFlash
+
+                            newPreemptFlash =
+                                Dict.map (\_ t -> t - dt) flashFromPreempts
+                                    |> Dict.filter (\_ t -> t > 0)
                         in
                         ( { model
-                            | simState    = newState
-                            , accumulator = newAcc - toFloat clockDelta
-                            , jobAnims    = newAnims
+                            | simState     = newState
+                            , accumulator  = newAcc - toFloat clockDelta
+                            , jobAnims     = newAnims
+                            , dropFlash    = newDropFlash
+                            , nodeFlash    = newNodeFlash
+                            , preemptFlash = newPreemptFlash
                           }
                         , Cmd.none
                         )
@@ -439,6 +532,14 @@ buildCheckpoints topo initState =
 clientXY : (Float -> Float -> Msg) -> JD.Decoder Msg
 clientXY toMsg =
     JD.map2 toMsg
+        (JD.field "clientX" JD.float)
+        (JD.field "clientY" JD.float)
+
+
+clientXYShift : (Bool -> Float -> Float -> Msg) -> JD.Decoder Msg
+clientXYShift toMsg =
+    JD.map3 toMsg
+        (JD.field "shiftKey" JD.bool)
         (JD.field "clientX" JD.float)
         (JD.field "clientY" JD.float)
 
@@ -682,9 +783,15 @@ viewCanvas model =
                 isoH = h * 2
                 baseCam = model.camera
                 cam0 = { baseCam | origin = ( 0, 0 ) }
+                -- Pivot on the true centroid of the scene elements so the station
+                -- stays centred when the camera spins or tilts. Using (w/2)/48
+                -- would bias toward (0,0) when minX > 0, causing visible drift.
+                sceneAllX = List.map .x model.config.nodes ++ List.map .x model.config.queues
+                sceneAllZ = List.map .y model.config.nodes ++ List.map .y model.config.queues
+                sceneCx = ((List.minimum sceneAllX |> Maybe.withDefault 0) + (List.maximum sceneAllX |> Maybe.withDefault 480)) / 2 / 48.0
+                sceneCz = ((List.minimum sceneAllZ |> Maybe.withDefault 0) + (List.maximum sceneAllZ |> Maybe.withDefault 240)) / 2 / 48.0
                 ( projCx, projCy ) =
-                    Camera.project cam0
-                        { x = (w / 2) / 48.0, y = 0, z = (h / 2) / 48.0 }
+                    Camera.project cam0 { x = sceneCx, y = 0, z = sceneCz }
                 cam = { baseCam | origin = ( isoW / 2 - projCx, isoH / 2 - projCy ) }
                 jobPositions =
                     Dict.map
@@ -692,6 +799,11 @@ viewCanvas model =
                             let
                                 dx = a.tx - a.x
                                 dy = a.ty - a.y
+                                distRemaining = sqrt (dx * dx + dy * dy)
+                                t = if a.segDist > 0 then clamp 0 1 (1 - distRemaining / a.segDist) else 1.0
+                                midWY = max a.segYFrom a.segYTo + 0.2
+                                u = 1 - t
+                                arcY = u * u * a.segYFrom + 2 * u * t * midWY + t * t * a.segYTo
                             in
                             { x        = a.x
                             , y        = a.y
@@ -699,6 +811,7 @@ viewCanvas model =
                             , ty       = a.ty
                             , inTransit = dx * dx + dy * dy > 4.0 || not (List.isEmpty a.waypoints)
                             , priority  = a.priority
+                            , arcY     = arcY
                             }
                         )
                         model.jobAnims
@@ -715,7 +828,7 @@ viewCanvas model =
                     , style "display" "block"
                     , style "cursor" (if model.drag /= Nothing then "grabbing" else "grab")
                     , style "user-select" "none"
-                    , on "mousedown" (clientXY DragStart)
+                    , on "mousedown" (clientXYShift DragStart)
                     , on "dblclick" (JD.succeed ResetCamera)
                     , preventDefaultOn "wheel"
                         (JD.map (\d -> ( WheelZoom d, True ))
@@ -723,7 +836,7 @@ viewCanvas model =
                         )
                     ]
                     [ IsoRenderer.viewStarfield cam isoW isoH
-                    , IsoRenderer.viewScene cam model.config model.simState metrics jobPositions
+                    , IsoRenderer.viewScene cam model.config model.simState metrics jobPositions model.dropFlash model.nodeFlash model.preemptFlash
                     , IsoRenderer.viewAlert (SimState.isInterruptActive model.simState) isoW
                     , IsoRenderer.viewLegend isoH
                     ]
@@ -1208,11 +1321,11 @@ animUnitsPerSec : Float
 animUnitsPerSec = 400.0
 
 
-stepJobAnims : Float -> Float -> Layout -> SimState -> List Event.Event -> Dict Int JobAnim -> Dict Int JobAnim
-stepJobAnims dt speed layout state newEventsChron anims =
+stepJobAnims : Float -> Float -> Layout -> ScenarioConfig -> SimState -> List Event.Event -> Dict Int JobAnim -> Dict Int JobAnim
+stepJobAnims dt speed layout cfg state newEventsChron anims =
     let
         withTargets =
-            List.foldl (applyEventToAnim layout state) anims newEventsChron
+            List.foldl (applyEventToAnim layout cfg state) anims newEventsChron
 
         budget =
             animUnitsPerSec * dt * max 1.0 speed
@@ -1230,18 +1343,28 @@ advanceAnim budget a =
     if dist <= budget then
         case a.waypoints of
             [] ->
-                { a | x = a.tx, y = a.ty }
+                { a | x = a.tx, y = a.ty, segYFrom = a.segYTo, segDist = 0 }
 
-            ( nx, ny ) :: rest ->
+            ( nx, ny, nwy ) :: rest ->
+                let
+                    newDist = sqrt ((nx - a.tx) * (nx - a.tx) + (ny - a.ty) * (ny - a.ty))
+                in
                 advanceAnim (budget - dist)
-                    { a | x = a.tx, y = a.ty, tx = nx, ty = ny, waypoints = rest }
+                    { a
+                    | x = a.tx, y = a.ty
+                    , tx = nx, ty = ny
+                    , waypoints = rest
+                    , segYFrom = a.segYTo
+                    , segYTo = nwy
+                    , segDist = newDist
+                    }
 
     else
         { a | x = a.x + dx / dist * budget, y = a.y + dy / dist * budget }
 
 
-applyEventToAnim : Layout -> SimState -> Event.Event -> Dict Int JobAnim -> Dict Int JobAnim
-applyEventToAnim layout state evt anims =
+applyEventToAnim : Layout -> ScenarioConfig -> SimState -> Event.Event -> Dict Int JobAnim -> Dict Int JobAnim
+applyEventToAnim layout cfg state evt anims =
     let
         nodePos nid =
             Dict.get nid layout.nodes |> Maybe.withDefault ( 0, 0 )
@@ -1249,22 +1372,46 @@ applyEventToAnim layout state evt anims =
         queuePos qid =
             Dict.get qid layout.queues |> Maybe.withDefault ( 0, 0 )
 
-        firstNodeId =
-            Dict.keys layout.nodes |> List.minimum |> Maybe.withDefault 1
+        nodeWY nid =
+            cfg.nodes |> List.filter (\n -> n.id == nid) |> List.head
+                |> Maybe.map (\n -> n.h / 2.0) |> Maybe.withDefault 0.5
 
-        sinkNodeId =
-            Dict.keys layout.nodes |> List.maximum |> Maybe.withDefault 99
+        queueWY qid =
+            cfg.queues |> List.filter (\q -> q.id == qid) |> List.head
+                |> Maybe.map (\q -> q.h / 2.0) |> Maybe.withDefault 0.2
+
+        sourceNodeIds =
+            cfg.nodes
+                |> List.filterMap
+                    (\n -> case n.kind of
+                        ScenarioConfig.SourceSpec _ -> Just n.id
+                        _                           -> Nothing
+                    )
+
+        sinkNodeIds =
+            cfg.nodes
+                |> List.filterMap
+                    (\n -> case n.kind of
+                        ScenarioConfig.SinkSpec -> Just n.id
+                        _                       -> Nothing
+                    )
     in
     case evt.kind of
         JobArrived (NodeID nid) (JobID jid) ->
-            if nid == firstNodeId then
+            if List.member nid sourceNodeIds then
                 let
                     prio     = SimState.getJob (JobID jid) state |> Maybe.map .priority |> Maybe.withDefault Normal
                     ( x, y ) = nodePos nid
+                    wy       = nodeWY nid
                 in
-                Dict.insert jid { x = x, y = y, tx = x, ty = y, waypoints = [], priority = prio } anims
+                Dict.insert jid
+                    { x = x, y = y, tx = x, ty = y
+                    , waypoints = [], priority = prio
+                    , segYFrom = wy, segYTo = wy, segDist = 0
+                    }
+                    anims
 
-            else if nid == sinkNodeId then
+            else if List.member nid sinkNodeIds then
                 Dict.remove jid anims
 
             else
@@ -1272,15 +1419,17 @@ applyEventToAnim layout state evt anims =
 
         JobEnqueued (QueueID qid) (JobID jid) ->
             let
-                wp = queuePos qid
+                ( qx, qy ) = queuePos qid
+                qwy        = queueWY qid
             in
-            Dict.update jid (Maybe.map (\a -> { a | waypoints = a.waypoints ++ [ wp ] })) anims
+            Dict.update jid (Maybe.map (\a -> { a | waypoints = a.waypoints ++ [ ( qx, qy, qwy ) ] })) anims
 
         JobDequeued (QueueID _) (NodeID nid) (JobID jid) ->
             let
-                wp = nodePos nid
+                ( nx, ny ) = nodePos nid
+                nwy        = nodeWY nid
             in
-            Dict.update jid (Maybe.map (\a -> { a | waypoints = a.waypoints ++ [ wp ] })) anims
+            Dict.update jid (Maybe.map (\a -> { a | waypoints = a.waypoints ++ [ ( nx, ny, nwy ) ] })) anims
 
         _ ->
             anims

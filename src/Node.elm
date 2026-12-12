@@ -27,10 +27,9 @@ type DispatchRule
 
 
 type alias SourceConfig =
-    { arrivalRate          : Float   -- mean jobs per time unit
-    , jobPriority          : Priority
-    , highPriorityFraction : Float   -- 0.0–1.0; fraction of arrivals upgraded to High priority
-    , jobLabel             : String
+    { arrivalRate     : Float                    -- mean jobs per time unit
+    , priorityWeights : List ( Priority, Float ) -- (priority, relative weight); normalised at sample time
+    , jobLabel        : String
     }
 
 
@@ -39,6 +38,7 @@ type alias WorkerConfig =
     , preemptive  : Bool
     , signoff     : Maybe LockID
     , halted      : Bool   -- True while an interrupt window is active for this worker
+    , pendingHalt : Bool   -- True during graceful interrupt: finish current job, then halt
     }
 
 

@@ -2,6 +2,7 @@ module Ensemble exposing
     ( Distribution
     , EnsembleStats
     , run
+    , runForSweep
     )
 
 import Dict exposing (Dict)
@@ -27,14 +28,16 @@ type alias Distribution =
 
 
 type alias EnsembleStats =
-    { n            : Int
-    , duration     : Int               -- simulated time per replica
-    , throughput   : Distribution
-    , avgCycleTime : Distribution
-    , p95CycleTime : Distribution
-    , utilisation  : Dict Int Distribution   -- keyed by NodeID int
-    , avgQueueLen  : Dict Int Distribution   -- keyed by QueueID int
-    , dropCount    : Dict Int Distribution
+    { n              : Int
+    , duration       : Int               -- simulated time per replica
+    , throughput     : Distribution
+    , avgCycleTime   : Distribution
+    , p95CycleTime   : Distribution
+    , utilisation    : Dict Int Distribution   -- keyed by NodeID int
+    , avgQueueLen    : Dict Int Distribution   -- keyed by QueueID int
+    , dropCount      : Dict Int Distribution
+    , rawThroughput  : List Float        -- one value per replica, for scatter plots
+    , rawCycleTime   : List Float
     }
 
 
@@ -53,8 +56,28 @@ run cfg topo initState =
             List.map
                 (\seed ->
                     { initState | seed = seed }
-                        |> Engine.advanceUntil (EventTime cfg.duration) topo
+                        |> Engine.advanceUntil (EventTime (toFloat cfg.duration)) topo
                         |> Metrics.compute
+                )
+                seeds
+    in
+    aggregate cfg metrics
+
+
+-- Like `run` but skips event logging and uses the fast metrics path — for sweep
+-- mode where per-node/queue details are not needed.
+runForSweep : { replicas : Int, duration : Int } -> Topology -> SimState -> EnsembleStats
+runForSweep cfg topo initState =
+    let
+        seeds =
+            generateSeeds cfg.replicas initState.seed
+
+        metrics =
+            List.map
+                (\seed ->
+                    { initState | seed = seed, logEvents = False }
+                        |> Engine.advanceUntil (EventTime (toFloat cfg.duration)) topo
+                        |> Metrics.computeForSweep
                 )
                 seeds
     in
@@ -86,6 +109,8 @@ aggregate cfg metrics =
         dist (List.map .avgCycleTime metrics)
     , p95CycleTime =
         dist (List.map .p95CycleTime metrics)
+    , rawThroughput = List.map .throughput metrics
+    , rawCycleTime  = List.map .avgCycleTime metrics
     , utilisation =
         nodeIds
             |> List.map (\nid ->

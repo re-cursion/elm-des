@@ -16,16 +16,26 @@ rendering is requested.
 
 import Camera exposing (Camera)
 import Dict
-import Id exposing (NodeID(..), QueueID(..))
+import Id exposing (JobID(..), NodeID(..), QueueID(..))
+import IsoTheme exposing (IsoTheme, floorBounds, priorityColor, priorityScale, smilPulse)
 import Job exposing (Priority(..))
 import Metrics exposing (NodeMetrics, QueueMetrics, SystemMetrics)
 import Node exposing (NodeState(..))
 import Queue
 import ScenarioConfig exposing (EdgeSpec, NodeSpec, QueueSpec, ScenarioConfig)
-import SceneObject exposing (BoxStyle, SceneObject, SceneShape(..), renderAll)
+import SceneObject exposing (SceneObject, SceneShape(..), renderAll)
 import SimState exposing (SimState)
 import Svg exposing (Svg)
 import Svg.Attributes as SA
+import Theme.Expanse exposing (expanseTheme)
+import Theme.Plain exposing (plainTheme)
+
+
+resolveTheme : String -> IsoTheme msg
+resolveTheme name =
+    case name of
+        "expanse" -> expanseTheme
+        _         -> plainTheme
 
 
 -- ── Types ─────────────────────────────────────────────────────────────────────
@@ -37,6 +47,7 @@ type alias JobIsoData =
     , ty       : Float
     , inTransit : Bool
     , priority  : Priority
+    , arcY     : Float
     }
 
 
@@ -48,10 +59,13 @@ viewScene
     -> SimState
     -> SystemMetrics
     -> Dict.Dict Int JobIsoData
+    -> Dict.Dict Int Float
+    -> Dict.Dict Int Float
+    -> Dict.Dict Int Float
     -> Svg msg
-viewScene cam cfg state metrics jobPositions =
+viewScene cam cfg state metrics jobPositions dropFlash nodeFlash preemptFlash =
     let
-        theme = cfg.meta.theme
+        theme = resolveTheme cfg.meta.theme
 
         nodeObjects =
             cfg.nodes
@@ -80,25 +94,97 @@ viewScene cam cfg state metrics jobPositions =
         edgeObjects =
             cfg.edges |> List.concatMap (edgeToObjects cfg)
 
+        -- Assign each enqueued job a slot inside its queue tube.
+        -- Uses the authoritative SimState queue membership (not position heuristics)
+        -- so ships at nearby docks are never mistakenly counted as queued.
+        queueSlots =
+            cfg.queues
+                |> List.foldl
+                    (\qspec acc ->
+                        let
+                            qwx  = qspec.x / 48.0
+                            qwz  = qspec.y / 48.0
+                            barW = toFloat qspec.capacity * 0.4
+                            lx   = qwx - barW / 2.0
+                            -- job IDs actually in this queue according to SimState
+                            enqueuedIds =
+                                SimState.getQueue (QueueID qspec.id) state
+                                    |> Maybe.map (Queue.toList >> List.map (.id >> (\(Id.JobID n) -> n)))
+                                    |> Maybe.withDefault []
+                                    |> List.sort
+                        in
+                        List.indexedMap
+                            (\i jobId ->
+                                ( jobId
+                                , { slotX = lx + (toFloat i + 0.5) * 0.4
+                                  , tubeY = qspec.h / 2.0
+                                  , tubeZ = qwz
+                                  }
+                                )
+                            )
+                            enqueuedIds
+                            |> List.foldl (\( id, info ) d -> Dict.insert id info d) acc
+                    )
+                    Dict.empty
+
         jobDots =
-            Dict.values jobPositions
+            Dict.toList jobPositions
                 |> List.concatMap
-                    (\job ->
+                    (\( jobId, job ) ->
                         let
                             baseX = job.x / 48.0
                             baseZ = job.y / 48.0
-                            dotY = if job.inTransit then 1.2 else 0.6
 
-                            -- If the ship has reached a dock, pull it up to the
-                            -- berth's approach port (−x face) and aim it into the
-                            -- dock; otherwise it flies toward its waypoint target.
-                            ( renderPos, target ) =
-                                case nearestDock cfg baseX baseZ of
-                                    Just c ->
-                                        ( { x = c.x - 0.55, z = c.z }, { x = c.x, z = c.z } )
+                            -- Flight height: queue tube centre when either end is a
+                            -- queue (ship skims straight through the conduit);
+                            -- full arc only for node-to-node hops.
+                            transitY =
+                                if not job.inTransit then
+                                    0.6
+                                else
+                                    cfg.queues
+                                        |> List.filterMap
+                                            (\q ->
+                                                if abs (q.x - job.x) < 5 && abs (q.y - job.y) < 5 then
+                                                    Just (q.h / 2.0)
+                                                else if abs (q.x - job.tx) < 5 && abs (q.y - job.ty) < 5 then
+                                                    Just (q.h / 2.0)
+                                                else
+                                                    Nothing
+                                            )
+                                        |> List.head
+                                        |> Maybe.withDefault job.arcY
+
+                            -- Priority: queue slot > dock berth > free flight.
+                            flight =
+                                case Dict.get jobId queueSlots of
+                                    Just slot ->
+                                        { renderPos = { x = slot.slotX, z = slot.tubeZ }
+                                        , dotY      = slot.tubeY
+                                        , target    = { x = slot.slotX + 0.4, z = slot.tubeZ }
+                                        , notDocked = False
+                                        }
 
                                     Nothing ->
-                                        ( { x = baseX, z = baseZ }, { x = job.tx / 48.0, z = job.ty / 48.0 } )
+                                        case nearestDock cfg baseX baseZ of
+                                            Just c ->
+                                                { renderPos = { x = c.x - 0.55, z = c.z }
+                                                , dotY      = transitY
+                                                , target    = { x = c.x, z = c.z }
+                                                , notDocked = False
+                                                }
+
+                                            Nothing ->
+                                                { renderPos = { x = baseX, z = baseZ }
+                                                , dotY      = transitY
+                                                , target    = { x = job.tx / 48.0, z = job.ty / 48.0 }
+                                                , notDocked = True
+                                                }
+
+                            renderPos = flight.renderPos
+                            dotY      = flight.dotY
+                            target    = flight.target
+                            notDocked = flight.notDocked
 
                             ( sx, sy )   = Camera.project cam { x = renderPos.x, y = dotY, z = renderPos.z }
                             ( shx, shy ) = Camera.project cam { x = renderPos.x, y = 0.02, z = renderPos.z }
@@ -118,22 +204,260 @@ viewScene cam cfg state metrics jobPositions =
                                     atan2 dsy dsx * 180.0 / pi + 90.0
                                 else
                                     restHeading
+                            s = priorityScale job.priority
+
+                            -- Exhaust trail: 3 fading dots behind the ship, shown
+                            -- only while in open transit (not on dock approach).
+                            trailDots =
+                                if not theme.showTrail || not job.inTransit || not notDocked then
+                                    []
+                                else
+                                    let
+                                        bx  = sx - tsx
+                                        by  = sy - tsy
+                                        blen = sqrt (bx * bx + by * by)
+                                    in
+                                    if blen < 1 then []
+                                    else
+                                        let
+                                            nbx = bx / blen
+                                            nby = by / blen
+                                            glowCol = if job.priority == Critical then "#ff7043" else "#4dd0e1"
+                                        in
+                                        List.range 1 3
+                                            |> List.map
+                                                (\i ->
+                                                    let fi = toFloat i
+                                                    in
+                                                    Svg.circle
+                                                        [ SA.cx      (String.fromFloat (sx + nbx * (fi * 5.0 * s + 8.0 * s)))
+                                                        , SA.cy      (String.fromFloat (sy + nby * (fi * 5.0 * s + 8.0 * s)))
+                                                        , SA.r       (String.fromFloat ((2.2 - fi * 0.5) * s))
+                                                        , SA.fill    glowCol
+                                                        , SA.opacity (String.fromFloat (0.48 - fi * 0.13))
+                                                        ]
+                                                        []
+                                                )
+                            -- Approach vector: faint dashed line toward the next
+                            -- waypoint, making the dispatcher's routing decision
+                            -- visible before the ship arrives. Suppressed when docked
+                            -- (the ship is already committed to a berth) and when the
+                            -- target is trivially close (avoids visual noise at rest).
+                            approachVec =
+                                if not theme.showApproach || not job.inTransit || not notDocked then
+                                    []
+                                else
+                                    let
+                                        ldx  = tsx - sx
+                                        ldy  = tsy - sy
+                                        dist = sqrt (ldx * ldx + ldy * ldy)
+                                    in
+                                    if dist < 8 then
+                                        []
+                                    else
+                                        [ Svg.line
+                                            [ SA.x1           (String.fromFloat sx)
+                                            , SA.y1           (String.fromFloat sy)
+                                            , SA.x2           (String.fromFloat tsx)
+                                            , SA.y2           (String.fromFloat tsy)
+                                            , SA.stroke       (priorityColor job.priority)
+                                            , SA.strokeWidth  "0.8"
+                                            , SA.strokeDasharray "3 4"
+                                            , SA.opacity      "0.28"
+                                            ]
+                                            []
+                                        ]
                         in
-                        [ Svg.ellipse
-                            [ SA.cx (String.fromFloat shx)
-                            , SA.cy (String.fromFloat shy)
-                            , SA.rx "7"
-                            , SA.ry "3"
-                            , SA.fill "#000"
-                            , SA.opacity "0.22"
-                            ]
-                            []
-                        , jobDot theme sx sy heading job.priority
-                        ]
+                        approachVec
+                        ++ trailDots
+                        ++ (if Dict.member jobId queueSlots then []
+                            else
+                                [ Svg.ellipse
+                                    [ SA.cx (String.fromFloat shx)
+                                    , SA.cy (String.fromFloat shy)
+                                    , SA.rx (String.fromFloat (7 * s))
+                                    , SA.ry (String.fromFloat (3 * s))
+                                    , SA.fill "#000"
+                                    , SA.opacity "0.22"
+                                    ]
+                                    []
+                                ]
+                           )
+                        ++ [ theme.jobMarker sx sy heading cam.scale job.priority ]
                     )
 
         allObjects =
             edgeObjects ++ nodeObjects ++ queueObjects
+
+        -- Welding sparks: small SMIL-animated dots above busy dock nodes.
+        -- Each spark has a fixed screen-space offset and an independent pulse
+        -- duration so they flicker asynchronously, reading as live work.
+        weldingSparks =
+            if not theme.showSparks then []
+            else
+                cfg.nodes
+                    |> List.concatMap
+                        (\spec ->
+                            case spec.kind of
+                                ScenarioConfig.WorkerSpec _ ->
+                                    let
+                                        mState = SimState.getNode (NodeID spec.id) state |> Maybe.map .state
+                                    in
+                                    case mState of
+                                        Just (Busy _ _) ->
+                                            let
+                                                ( bsx, bsy ) =
+                                                    Camera.project cam
+                                                        { x = spec.x / 48.0
+                                                        , y = spec.h + 0.05
+                                                        , z = spec.y / 48.0
+                                                        }
+                                                -- Fixed offsets + SMIL durations: 5 sparks that
+                                                -- never all fire at once (prime-ish periods).
+                                                sparks =
+                                                    [ { dx = 0,  dy = -9,  r = 1.8, dur = "0.6s" }
+                                                    , { dx = -7, dy = -5,  r = 1.4, dur = "0.8s" }
+                                                    , { dx = 6,  dy = -4,  r = 1.6, dur = "0.5s" }
+                                                    , { dx = -3, dy = -13, r = 1.2, dur = "0.9s" }
+                                                    , { dx = 5,  dy = -12, r = 1.0, dur = "0.7s" }
+                                                    ]
+                                            in
+                                            List.map
+                                                (\sp ->
+                                                    let { dx, dy, r, dur } = sp
+                                                    in
+                                                    Svg.circle
+                                                        [ SA.cx      (String.fromFloat (bsx + toFloat dx))
+                                                        , SA.cy      (String.fromFloat (bsy + toFloat dy))
+                                                        , SA.r       (String.fromFloat r)
+                                                        , SA.fill    "#FFD54F"
+                                                        , SA.opacity "0"
+                                                        ]
+                                                        [ smilPulse "opacity" "0;1;0" dur ]
+                                                )
+                                            sparks
+
+                                        _ ->
+                                            []
+
+                                _ ->
+                                    []
+                        )
+
+        -- Red flash overlay on queue platforms when a job is dropped.
+        -- Opacity fades from 0.55 → 0 as the flash timer drains (0.6 → 0 s).
+        dropFlashOverlays =
+            cfg.queues
+                |> List.filterMap
+                    (\spec ->
+                        Dict.get spec.id dropFlash
+                            |> Maybe.map
+                                (\t ->
+                                    let
+                                        intensity = clamp 0 1 (t / 0.6)
+                                        barW      = toFloat spec.capacity * 0.4
+                                        pos       = { x = spec.x / 48.0, y = spec.h + 0.01, z = spec.y / 48.0 }
+                                        obj       =
+                                            { pos    = pos
+                                            , height = 0.0
+                                            , shape  = FlatTile
+                                                { w      = barW
+                                                , d      = 0.6
+                                                , fill   = "#EF5350"
+                                                , stroke = "none"
+                                                }
+                                            }
+                                    in
+                                    Svg.g
+                                        [ SA.opacity (String.fromFloat (intensity * 0.55)) ]
+                                        (renderAll cam [ obj ])
+                                )
+                    )
+
+        -- Persistent capacity-pressure overlay: amber tint at ≥75% full,
+        -- red tint at 100%. Fades in linearly over the 75–100% range so it
+        -- reads as "approaching danger" rather than snapping on all at once.
+        -- Sits above the queue box but below ships and the transient drop flash.
+        capacityWarnings =
+            cfg.queues
+                |> List.filterMap
+                    (\spec ->
+                        let
+                            len =
+                                SimState.getQueue (QueueID spec.id) state
+                                    |> Maybe.map Queue.size
+                                    |> Maybe.withDefault 0
+                            fillFrac = toFloat len / toFloat spec.capacity
+                        in
+                        if fillFrac < 0.75 then
+                            Nothing
+                        else
+                            let
+                                pressure = (fillFrac - 0.75) / 0.25
+                                color    = if fillFrac >= 1.0 then "#EF5350" else "#FFA726"
+                                opacity  = pressure * 0.38
+                                barW     = toFloat spec.capacity * 0.4
+                                pos      = { x = spec.x / 48.0, y = spec.h + 0.005, z = spec.y / 48.0 }
+                                obj      =
+                                    { pos    = pos
+                                    , height = 0.0
+                                    , shape  = FlatTile { w = barW, d = 0.6, fill = color, stroke = "none" }
+                                    }
+                            in
+                            Just
+                                (Svg.g [ SA.opacity (String.fromFloat opacity) ]
+                                    (renderAll cam [ obj ])
+                                )
+                    )
+
+        -- Preemption rings: orange flash on the dock that was interrupted.
+        -- Larger radius and shorter duration (0.7 s) than arrival glows so the
+        -- "warship bumps freighter" moment reads as a distinct, violent event.
+        preemptRings =
+            cfg.nodes
+                |> List.filterMap
+                    (\spec ->
+                        Dict.get spec.id preemptFlash
+                            |> Maybe.map
+                                (\t ->
+                                    let
+                                        intensity  = clamp 0 1 (t / 0.7)
+                                        ( gx, gy ) =
+                                            Camera.project cam
+                                                { x = spec.x / 48.0
+                                                , y = spec.h / 2.0
+                                                , z = spec.y / 48.0
+                                                }
+                                    in
+                                    sphereBubble gx gy 36 "#FF7043" (intensity * 0.9)
+                                )
+                    )
+
+        -- Gate-arch flash rings: screen-space glow circles around source/sink
+        -- nodes when a ship spawns or departs. Source = teal, Sink = purple.
+        nodeGlows =
+            cfg.nodes
+                |> List.filterMap
+                    (\spec ->
+                        Dict.get spec.id nodeFlash
+                            |> Maybe.map
+                                (\t ->
+                                    let
+                                        intensity = clamp 0 1 (t / 0.5)
+                                        ( gx, gy ) =
+                                            Camera.project cam
+                                                { x = spec.x / 48.0
+                                                , y = spec.h / 2.0
+                                                , z = spec.y / 48.0
+                                                }
+                                        colour =
+                                            case spec.kind of
+                                                ScenarioConfig.SinkSpec -> "#AB47BC"
+                                                _                       -> "#26C6DA"
+                                    in
+                                    sphereBubble gx gy 28 colour (intensity * 0.85)
+                                )
+                    )
 
         nodeLabels =
             cfg.nodes
@@ -157,10 +481,16 @@ viewScene cam cfg state metrics jobPositions =
                 )
     in
     Svg.g []
-        ( renderAll cam [ floorSlab cfg ]
-            ++ renderAll cam (floorTiles cfg)
+        ( theme.svgDefs
+            :: renderAll cam [ floorSlab theme cfg ]
+            ++ renderAll cam (theme.floorTiles (floorBounds cfg))
             ++ renderAll cam allObjects
+            ++ capacityWarnings
             ++ jobDots
+            ++ weldingSparks
+            ++ dropFlashOverlays
+            ++ preemptRings
+            ++ nodeGlows
             ++ nodeLabels
             ++ queueLabels
         )
@@ -168,88 +498,32 @@ viewScene cam cfg state metrics jobPositions =
 
 -- ── Floor ─────────────────────────────────────────────────────────────────────
 
-{-| Extent of the floor in integer world-tile coordinates, padded by a margin
-around the scene's nodes and queues. -}
-floorBounds : ScenarioConfig -> { x0 : Int, z0 : Int, x1 : Int, z1 : Int }
-floorBounds cfg =
-    let
-        allX = List.map .x cfg.nodes ++ List.map .x cfg.queues
-        allZ = List.map .y cfg.nodes ++ List.map .y cfg.queues
-
-        minWX = (List.minimum allX |> Maybe.withDefault 0)  / 48.0
-        maxWX = (List.maximum allX |> Maybe.withDefault 480) / 48.0
-        minWZ = (List.minimum allZ |> Maybe.withDefault 0)  / 48.0
-        maxWZ = (List.maximum allZ |> Maybe.withDefault 240) / 48.0
-    in
-    { x0 = floor (minWX - 1.5)
-    , z0 = floor (minWZ - 1.5)
-    , x1 = ceiling (maxWX + 1.5)
-    , z1 = ceiling (maxWZ + 1.5)
-    }
-
-
 {-| A single thick slab spanning the whole floor; gives the ground visible
 edge thickness without drawing four walls per tile. -}
-floorSlab : ScenarioConfig -> SceneObject msg
-floorSlab cfg =
+floorSlab : IsoTheme msg -> ScenarioConfig -> SceneObject msg
+floorSlab theme cfg =
     let
         b  = floorBounds cfg
         w  = toFloat (b.x1 - b.x0)
         d  = toFloat (b.z1 - b.z0)
         cx = (toFloat b.x0 + toFloat b.x1) / 2
         cz = (toFloat b.z0 + toFloat b.z1) / 2
-        isExpanse = cfg.meta.theme == "expanse"
-        style =
-            if isExpanse then
-                { topColour = "#0A1422", leftColour = "#060D16", rightColour = "#04090F", w = w, d = d }
-            else
-                { topColour = "#2B3A42", leftColour = "#1C2930", rightColour = "#141E24", w = w, d = d }
+        sc = theme.floorSlabColors
+        style = { topColour = sc.top, leftColour = sc.left, rightColour = sc.right, w = w, d = d }
     in
     { pos = { x = cx, y = -0.15, z = cz }, height = 0.15, shape = Box style }
 
 
-{-| Flat checkerboard quads on the slab's top surface. Each is one polygon
-(no walls), so the whole grid is cheap. -}
-floorTiles : ScenarioConfig -> List (SceneObject msg)
-floorTiles cfg =
-    let
-        b = floorBounds cfg
-        cols = List.range b.x0 (b.x1 - 1)
-        rows = List.range b.z0 (b.z1 - 1)
-        isExpanse = cfg.meta.theme == "expanse"
-        ( fillA, fillB ) =
-            if isExpanse then ( "#0D1B2A", "#111F2E" ) else ( "#37474F", "#2E3C44" )
-        seam =
-            if isExpanse then "#060E18" else "#26333A"
-    in
-    List.concatMap
-        (\col ->
-            List.map
-                (\row ->
-                    { pos    = { x = toFloat col + 0.5, y = 0.001, z = toFloat row + 0.5 }
-                    , height = 0.0
-                    , shape  = FlatTile
-                        { w = 0.96, d = 0.96
-                        , fill = if modBy 2 (col + row) == 0 then fillA else fillB
-                        , stroke = seam
-                        }
-                    }
-                )
-                rows
-        )
-        cols
-
-
 -- ── Node → SceneObjects ───────────────────────────────────────────────────────
 
-nodeToObjects : String -> NodeSpec -> NodeMetrics -> Maybe NodeState -> List (SceneObject msg)
+nodeToObjects : IsoTheme msg -> NodeSpec -> NodeMetrics -> Maybe NodeState -> List (SceneObject msg)
 nodeToObjects theme spec metrics mState =
     let
         pos = { x = spec.x / 48.0, y = 0.0, z = spec.y / 48.0 }
         h   = spec.h
         u   = metrics.utilisation
 
-        baseStyle = nodeBoxStyle theme spec u
+        baseStyle = theme.nodeStyle spec.kind u
         nodeW = baseStyle.w
 
         -- During a bosmang all-hands the worker downs tools: render the box
@@ -285,14 +559,16 @@ nodeToObjects theme spec metrics mState =
                 let
                     ( padColour, padRim ) =
                         case mState of
-                            Just Idle       -> ( "#1B5E20", "#43A047" )   -- free: green
-                            Nothing         -> ( "#1B5E20", "#43A047" )
-                            Just (Paused _) -> ( "#3E2723", "#5D4037" )   -- meeting: dim
-                            _               -> ( "#B26A00", "#FFB300" )   -- occupied: amber
+                            Just Idle            -> ( "#1B5E20", "#43A047" )
+                            Nothing              -> ( "#1B5E20", "#43A047" )
+                            Just (Paused _)      -> ( "#3E2723", "#5D4037" )
+                            Just (Preempted _ _) -> ( "#BF360C", "#FF7043" )
+                            _                    -> ( "#B26A00", "#FFB300" )
+                    ps = theme.landingPadSize
                 in
                 [ { pos    = { x = pos.x, y = 0.004, z = pos.z }
                   , height = 0.0
-                  , shape  = FlatTile { w = 1.4, d = 1.4, fill = padColour, stroke = padRim }
+                  , shape  = FlatTile { w = ps, d = ps, fill = padColour, stroke = padRim }
                   }
                 ]
             else
@@ -333,108 +609,9 @@ nodeToObjects theme spec metrics mState =
             }
 
         decor =
-            if theme == "expanse" then
-                expanseDecor spec pos h nodeW
-            else
-                []
+            theme.decor spec pos h nodeW
     in
     pad ++ [ node, utilBar ] ++ beacon ++ decor
-
-
-{-| Expanse "station dressing" — extra SceneObjects that make each node kind
-read as part of a space station rather than a plain box. All built from Box
-primitives so they depth-sort with the rest of the scene.
-
-  * Dock (worker): two docking-clamp arms on the −x approach face + a guidance
-    light the ship noses up to.
-  * Dispatcher (Traffic Control): an antenna mast topped by a cyan beacon.
-  * Source/Sink (Arrivals/Departure): a jump-gate arch (two pylons + top beam).
--}
-expanseDecor : NodeSpec -> { x : Float, y : Float, z : Float } -> Float -> Float -> List (SceneObject msg)
-expanseDecor spec pos h nodeW =
-    let
-        -- Rectangular box with auto-shaded side faces, placed by its footprint
-        -- centre at (px,py,pz).
-        boxAt px py pz w d ph top left right =
-            { pos    = { x = px, y = py, z = pz }
-            , height = ph
-            , shape  = Box { topColour = top, leftColour = left, rightColour = right, w = w, d = d }
-            }
-
-        strut px py pz ph w colour =
-            boxAt px py pz w w ph colour colour colour
-
-        hw = nodeW / 2.0
-    in
-    case spec.kind of
-        ScenarioConfig.WorkerSpec _ ->
-            let
-                clamp = "#455A64"
-                armX  = pos.x - hw - 0.04
-                postH = h * 0.9
-            in
-            -- A docking berth: two clamp posts on the −x approach face joined by
-            -- a crossbeam (the docking collar frame the ship noses into), a
-            -- rooftop sensor block, and the cyan guidance light.
-            [ strut armX 0.0 (pos.z - hw + 0.12) postH 0.12 clamp
-            , strut armX 0.0 (pos.z + hw - 0.12) postH 0.12 clamp
-            , boxAt armX postH pos.z 0.14 (nodeW - 0.04) 0.12 "#607D8B" "#455A64" "#37474F"
-            , boxAt pos.x h (pos.z - hw + 0.2) 0.42 0.3 0.2 "#546E7A" "#37474F" "#263238"
-            , { pos    = { x = pos.x - hw - 0.18, y = h * 0.45, z = pos.z }
-              , height = 0.1
-              , shape  = Box { topColour = "#26C6DA", leftColour = "#0097A7", rightColour = "#006064", w = 0.12, d = 0.12 }
-              }
-            ]
-
-        ScenarioConfig.DispatcherSpec _ ->
-            -- Control hub: a stepped-back upper deck, an antenna mast, and a
-            -- pulsing beacon — a little traffic-control tower.
-            [ boxAt pos.x h pos.z (nodeW * 0.62) (nodeW * 0.62) 0.38 "#FFB300" "#E65100" "#BF360C"
-            , strut pos.x (h + 0.38) pos.z 0.5 0.08 "#90A4AE"
-            , { pos    = { x = pos.x, y = h + 0.88, z = pos.z }
-              , height = 0.14
-              , shape  = Box { topColour = "#4DD0E1", leftColour = "#26C6DA", rightColour = "#0097A7", w = 0.18, d = 0.18 }
-              }
-            ]
-
-        ScenarioConfig.SourceSpec _ ->
-            gateArch pos h hw "#00838F"
-
-        ScenarioConfig.SinkSpec ->
-            gateArch pos h hw "#6A1B9A"
-
-        ScenarioConfig.InterruptSpec ->
-            []
-
-
-{-| A jump-gate arch: two pylons flanking the node in z, joined by a top beam. -}
-gateArch : { x : Float, y : Float, z : Float } -> Float -> Float -> String -> List (SceneObject msg)
-gateArch pos h hw colour =
-    let
-        zoff = hw + 0.18
-        topY = h + 0.35
-        pylon pz =
-            { pos    = { x = pos.x, y = 0.0, z = pos.z + pz }
-            , height = topY
-            , shape  = Box { topColour = colour, leftColour = darkenHex colour, rightColour = darkenHex colour, w = 0.14, d = 0.14 }
-            }
-    in
-    [ pylon -zoff
-    , pylon zoff
-    , { pos    = { x = pos.x, y = topY, z = pos.z }
-      , height = 0.14
-      , shape  = Box { topColour = colour, leftColour = darkenHex colour, rightColour = darkenHex colour, w = 0.14, d = 2.0 * zoff + 0.14 }
-      }
-    ]
-
-
-{-| Crude fixed darkening for the small set of gate colours used above. -}
-darkenHex : String -> String
-darkenHex c =
-    case c of
-        "#00838F" -> "#004D40"
-        "#6A1B9A" -> "#2E0064"
-        _         -> "#222"
 
 
 {-| State-signalling beacon colour for a worker node. `Idle` (and non-worker
@@ -450,68 +627,23 @@ beaconColour st =
         Idle          -> Nothing
 
 
-nodeBoxStyle : String -> NodeSpec -> Float -> BoxStyle
-nodeBoxStyle theme spec u =
-    case spec.kind of
-        ScenarioConfig.SourceSpec _ ->
-            if theme == "expanse" then
-                { topColour = "#00838F", leftColour = "#006064", rightColour = "#004D40", w = 1.0, d = 1.0 }
-            else
-                { topColour = "#4CAF50", leftColour = "#388E3C", rightColour = "#2E7D32", w = 1.0, d = 1.0 }
-
-        ScenarioConfig.SinkSpec ->
-            if theme == "expanse" then
-                { topColour = "#6A1B9A", leftColour = "#4A148C", rightColour = "#2E0064", w = 1.0, d = 1.0 }
-            else
-                { topColour = "#9E9E9E", leftColour = "#757575", rightColour = "#616161", w = 1.0, d = 1.0 }
-
-        ScenarioConfig.WorkerSpec _ ->
-            if theme == "expanse" then
-                let
-                    ( top, left, right ) =
-                        if u > 0.8 then ( "#FF7043", "#E64A19", "#BF360C" )
-                        else if u > 0.5 then ( "#78909C", "#546E7A", "#37474F" )
-                        else ( "#546E7A", "#37474F", "#263238" )
-                in
-                { topColour = top, leftColour = left, rightColour = right, w = 1.0, d = 1.0 }
-            else
-                let top = if u > 0.8 then "#EF5350" else if u > 0.5 then "#FFA726" else "#42A5F5"
-                in { topColour = top, leftColour = darken top, rightColour = darken2 top, w = 1.0, d = 1.0 }
-
-        ScenarioConfig.DispatcherSpec _ ->
-            if theme == "expanse" then
-                { topColour = "#FF8F00", leftColour = "#E65100", rightColour = "#BF360C", w = 1.0, d = 1.0 }
-            else
-                { topColour = "#AB47BC", leftColour = "#7B1FA2", rightColour = "#6A1B9A", w = 1.0, d = 1.0 }
-
-        ScenarioConfig.InterruptSpec ->
-            if theme == "expanse" then
-                { topColour = "#B71C1C", leftColour = "#7F0000", rightColour = "#5D0000", w = 0.8, d = 0.8 }
-            else
-                { topColour = "#F44336", leftColour = "#C62828", rightColour = "#B71C1C", w = 0.6, d = 0.6 }
-
-
 -- ── Queue → SceneObjects ──────────────────────────────────────────────────────
 
-queueToObjects : String -> QueueSpec -> List Priority -> QueueMetrics -> List (SceneObject msg)
+queueToObjects : IsoTheme msg -> QueueSpec -> List Priority -> QueueMetrics -> List (SceneObject msg)
 queueToObjects theme spec prios _ =
     let
         pos  = { x = spec.x / 48.0, y = 0.0, z = spec.y / 48.0 }
         barW = toFloat spec.capacity * 0.4
 
-        ( ptTop, ptLeft, ptRight ) =
-            if theme == "expanse" then
-                ( "#8D4004", "#6D2E02", "#4E1E01" )
-            else
-                ( "#607D8B", "#455A64", "#37474F" )
+        qc = theme.queueColors
 
         platform =
             { pos    = pos
             , height = spec.h
             , shape  = Box
-                { topColour   = ptTop
-                , leftColour  = ptLeft
-                , rightColour = ptRight
+                { topColour   = qc.top
+                , leftColour  = qc.left
+                , rightColour = qc.right
                 , w = barW
                 , d = 0.6
                 }
@@ -525,14 +657,10 @@ queueToObjects theme spec prios _ =
         leftEdge = pos.x - barW / 2
         slotX i  = leftEdge + (toFloat i + 0.5) * cell
 
-        ( skTop, skLeft, skRight ) =
-            if theme == "expanse" then
-                ( "#05202B", "#03161E", "#020E14" )
-            else
-                ( "#2F3E46", "#26333A", "#1C262C" )
-
         -- One recessed socket per capacity slot, so empty capacity is visible
         -- at a glance (a "3/6 full" buffer reads without the label).
+        sc = theme.socketColors
+
         slotSockets =
             List.range 0 (spec.capacity - 1)
                 |> List.map
@@ -540,33 +668,19 @@ queueToObjects theme spec prios _ =
                         { pos    = { x = slotX i, y = spec.h, z = pos.z }
                         , height = 0.05
                         , shape  = Box
-                            { topColour = skTop, leftColour = skLeft, rightColour = skRight
+                            { topColour = sc.top, leftColour = sc.left, rightColour = sc.right
                             , w = 0.3, d = 0.4
                             }
                         }
                     )
 
-        -- Filled slots: bright priority-coloured cubes seated in their socket.
-        jobCubes =
+        -- Filled slots: theme-provided object per job (box, ship silhouette, etc.)
+        jobObjects =
             List.indexedMap
-                (\i prio ->
-                    { pos    = { x = slotX i, y = spec.h + 0.05, z = pos.z }
-                    , height = 0.28
-                    , shape  = Box (jobBoxStyle prio)
-                    }
-                )
+                (\i prio -> theme.jobInQueue (slotX i) spec.h pos.z prio)
                 prios
     in
-    platform :: (slotSockets ++ jobCubes)
-
-
-jobBoxStyle : Priority -> BoxStyle
-jobBoxStyle prio =
-    case prio of
-        Low      -> { topColour = "#b2bec3", leftColour = "#8e9aa3", rightColour = "#747e86", w = 0.25, d = 0.35 }
-        Normal   -> { topColour = "#74b9ff", leftColour = "#4a9de0", rightColour = "#2e7fc4", w = 0.25, d = 0.35 }
-        High     -> { topColour = "#fdcb6e", leftColour = "#e0b050", rightColour = "#c49030", w = 0.25, d = 0.35 }
-        Critical -> { topColour = "#d63031", leftColour = "#b52021", rightColour = "#961010", w = 0.25, d = 0.35 }
+    platform :: (slotSockets ++ jobObjects ++ theme.queueDecor spec prios)
 
 
 -- ── Edge → SceneObject ────────────────────────────────────────────────────────
@@ -579,7 +693,18 @@ edgeToObjects : ScenarioConfig -> EdgeSpec -> List (SceneObject msg)
 edgeToObjects cfg edge =
     case ( resolveEndpoint cfg edge.from, resolveEndpoint cfg edge.to ) of
         ( Just fp, Just tp ) ->
-            arcSamples fp tp 10
+            let
+                -- Straight when either endpoint is a queue (ships skim the tube
+                -- level); arc only for pure node-to-node hops.
+                involvesQueue =
+                    String.startsWith "queue:" edge.from
+                    || String.startsWith "queue:" edge.to
+
+                pts =
+                    if involvesQueue then straightSamples fp tp 10
+                    else arcSamples fp tp 10
+            in
+            pts
                 |> segmentPairs
                 |> List.map
                     (\( a, b ) ->
@@ -596,6 +721,23 @@ edgeToObjects cfg edge =
 
         _ ->
             []
+
+
+straightSamples :
+    { x : Float, y : Float, z : Float }
+    -> { x : Float, y : Float, z : Float }
+    -> Int
+    -> List { x : Float, y : Float, z : Float }
+straightSamples a b n =
+    List.range 0 n
+        |> List.map
+            (\i ->
+                let t = toFloat i / toFloat n
+                in { x = a.x + t * (b.x - a.x)
+                   , y = a.y + t * (b.y - a.y)
+                   , z = a.z + t * (b.z - a.z)
+                   }
+            )
 
 
 {-| Sample a quadratic Bézier (from → arcMid → to) into n+1 points. -}
@@ -768,95 +910,6 @@ isoText sx sy colour size weight content =
         [ Svg.text content ]
 
 
--- ── Job dot ───────────────────────────────────────────────────────────────────
-
-jobDot : String -> Float -> Float -> Float -> Priority -> Svg msg
-jobDot theme sx sy heading prio =
-    if theme == "expanse" then
-        shipMarker sx sy heading prio
-    else
-        Svg.circle
-            [ SA.cx   (String.fromFloat sx)
-            , SA.cy   (String.fromFloat sy)
-            , SA.r    "5"
-            , SA.fill (priorityColor prio)
-            ]
-            []
-
-
-{-| A small angular hull silhouette (bow up) used as the job marker in the
-expanse theme — an asset-free vector ship in place of a plain dot. Critical
-jobs get a brighter outline so warships stand out in transit. -}
-shipMarker : Float -> Float -> Float -> Priority -> Svg msg
-shipMarker sx sy heading prio =
-    let
-        pt dx dy =
-            String.fromFloat (sx + dx) ++ "," ++ String.fromFloat (sy + dy)
-
-        -- A blocky utilitarian frigate (Expanse-style: flat-nosed hull, raised
-        -- bridge, broad drive block — not a pointed rocket). Authored bow-up
-        -- (toward −y); the group rotates about (sx,sy) to face the heading.
-        hull =
-            String.join " "
-                [ pt -1.8 -9, pt 1.8 -9      -- flat nose
-                , pt 3 -5, pt 3 5            -- straight flanks
-                , pt 2.2 7.5, pt -2.2 7.5    -- shoulders into the drive block
-                , pt -3 5, pt -3 -5
-                ]
-
-        -- raised bridge superstructure near the bow
-        bridge =
-            String.join " " [ pt -1.4 -6, pt 1.4 -6, pt 1.1 -2.5, pt -1.1 -2.5 ]
-
-        -- broad aft drive block
-        drive =
-            String.join " " [ pt -2.6 5.2, pt 2.6 5.2, pt 2.6 7.8, pt -2.6 7.8 ]
-
-        stroke =
-            case prio of
-                Critical -> "#ffe08a"
-                _        -> "#0b1b26"
-
-        rot =
-            "rotate(" ++ String.fromFloat heading
-                ++ " " ++ String.fromFloat sx
-                ++ " " ++ String.fromFloat sy ++ ")"
-
-        poly pts fill sw =
-            Svg.polygon [ SA.points pts, SA.fill fill, SA.stroke "#0b1b26", SA.strokeWidth sw, SA.strokeLinejoin "round" ] []
-
-        engineGlow ex =
-            Svg.circle
-                [ SA.cx (String.fromFloat (sx + ex)), SA.cy (String.fromFloat (sy + 8.2)), SA.r "1.3"
-                , SA.fill (if prio == Critical then "#ff7043" else "#4dd0e1")
-                ]
-                [ smilPulse "opacity" "0.4;1;0.4" "0.7s" ]
-    in
-    Svg.g [ SA.transform rot ]
-        [ Svg.polygon
-            [ SA.points hull
-            , SA.fill   (priorityColor prio)
-            , SA.stroke stroke
-            , SA.strokeWidth (if prio == Critical then "1.3" else "0.8")
-            , SA.strokeLinejoin "round"
-            ]
-            []
-        , poly drive "#263238" "0.4"
-        , poly bridge "#90A4AE" "0.4"
-        , engineGlow -1.3
-        , engineGlow 1.3
-        ]
-
-
-priorityColor : Priority -> String
-priorityColor p =
-    case p of
-        Low      -> "#b2bec3"
-        Normal   -> "#74b9ff"
-        High     -> "#fdcb6e"
-        Critical -> "#d63031"
-
-
 -- ── Interrupt alert overlay ───────────────────────────────────────────────────
 
 {-| Screen-space banner shown across the top of the iso canvas while a bosmang
@@ -972,19 +1025,6 @@ viewLegend canvasH =
         ]
 
 
-{-| A looping SMIL `<animate>` child — pulses an attribute through `values`
-without any per-frame work in Elm (the browser drives it). -}
-smilPulse : String -> String -> String -> Svg msg
-smilPulse attr values dur =
-    Svg.node "animate"
-        [ SA.attributeName attr
-        , SA.values values
-        , SA.dur dur
-        , SA.repeatCount "indefinite"
-        ]
-        []
-
-
 -- ── Starfield ─────────────────────────────────────────────────────────────────
 
 {-| Parallax starfield for the isometric background.
@@ -1039,6 +1079,67 @@ viewStarfield cam canvasW canvasH =
         )
 
 
+-- ── Sphere bubble ─────────────────────────────────────────────────────────────
+
+{-| A layered "transparent energy sphere" effect at screen position (gx, gy).
+  Layers, back to front:
+    1. Soft outer glow  — wide fuzzy halo
+    2. Interior tint    — very faint fill (refraction colour)
+    3. Rim ring         — the sphere's bright edge
+    4. Inner ring       — suggests glass thickness / depth
+    5. Specular spot    — white highlight offset toward the light source
+-}
+sphereBubble : Float -> Float -> Float -> String -> Float -> Svg msg
+sphereBubble gx gy r colour opacity =
+    let
+        cx  = String.fromFloat gx
+        cy  = String.fromFloat gy
+        rs  = String.fromFloat r
+        ri  = String.fromFloat (r * 0.82)
+        ro  = String.fromFloat (r * 1.22)
+        -- Specular dot: main round highlight
+        hx  = String.fromFloat (gx - r * 0.32)
+        hy  = String.fromFloat (gy - r * 0.42)
+        hrx = String.fromFloat (r * 0.22)
+        hry = String.fromFloat (r * 0.14)
+        -- Glare streak: thin horizontal slash above the dot (lens/glass glare)
+        glx  = String.fromFloat (gx - r * 0.12)
+        gly  = String.fromFloat (gy - r * 0.60)
+        glrx = String.fromFloat (r * 0.30)
+        glry = String.fromFloat (r * 0.045)
+    in
+    Svg.g [ SA.opacity (String.fromFloat opacity) ]
+        [ Svg.circle
+            [ SA.cx cx, SA.cy cy, SA.r ro
+            , SA.fill "none", SA.stroke colour
+            , SA.strokeWidth (String.fromFloat (r * 0.25))
+            , SA.opacity "0.12"
+            ] []
+        , Svg.circle
+            [ SA.cx cx, SA.cy cy, SA.r rs
+            , SA.fill colour, SA.opacity "0.07"
+            ] []
+        , Svg.circle
+            [ SA.cx cx, SA.cy cy, SA.r rs
+            , SA.fill "none", SA.stroke colour
+            , SA.strokeWidth "2", SA.opacity "0.9"
+            ] []
+        , Svg.circle
+            [ SA.cx cx, SA.cy cy, SA.r ri
+            , SA.fill "none", SA.stroke colour
+            , SA.strokeWidth "1", SA.opacity "0.35"
+            ] []
+        , Svg.ellipse
+            [ SA.cx hx, SA.cy hy, SA.rx hrx, SA.ry hry
+            , SA.fill "#ffffff", SA.opacity "0.55"
+            ] []
+        , Svg.ellipse
+            [ SA.cx glx, SA.cy gly, SA.rx glrx, SA.ry glry
+            , SA.fill "#ffffff", SA.opacity "0.80"
+            ] []
+        ]
+
+
 -- ── Colour helpers ────────────────────────────────────────────────────────────
 
 utilColour : Float -> String
@@ -1046,25 +1147,6 @@ utilColour u =
     if u > 0.9 then "#EF5350"
     else if u > 0.7 then "#FFA726"
     else "#66BB6A"
-
-
-
-darken : String -> String
-darken c =
-    case c of
-        "#EF5350" -> "#C62828"
-        "#FFA726" -> "#E65100"
-        "#42A5F5" -> "#1565C0"
-        _         -> "#333"
-
-
-darken2 : String -> String
-darken2 c =
-    case c of
-        "#EF5350" -> "#B71C1C"
-        "#FFA726" -> "#BF360C"
-        "#42A5F5" -> "#0D47A1"
-        _         -> "#222"
 
 
 -- ── Empty defaults ────────────────────────────────────────────────────────────

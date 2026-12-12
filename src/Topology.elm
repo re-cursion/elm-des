@@ -5,6 +5,7 @@ module Topology exposing
     , addInputEdge
     , addOutputEdge
     , nodeInput
+    , nodeInputs
     , nodeOutputs
     , queueConsumers
     )
@@ -13,11 +14,11 @@ import Dict exposing (Dict)
 import Id exposing (NodeID(..), QueueID(..))
 
 
--- nodeInput    : which queue a node pulls from (single input per node)
--- nodeOutputs  : which queues a node pushes finished jobs into
--- queueConsumers : which nodes pull from a given queue (inverse of nodeInput)
+-- nodeInputs    : which queues a node may pull from (ordered; try first non-empty)
+-- nodeOutputs   : which queues a node pushes finished jobs into
+-- queueConsumers: which nodes pull from a given queue (inverse of nodeInputs)
 type alias Topology =
-    { nodeInput      : Dict Int QueueID
+    { nodeInputs     : Dict Int (List QueueID)
     , nodeOutputs    : Dict Int (List QueueID)
     , queueConsumers : Dict Int (List NodeID)
     }
@@ -25,13 +26,13 @@ type alias Topology =
 
 empty : Topology
 empty =
-    { nodeInput = Dict.empty
-    , nodeOutputs = Dict.empty
+    { nodeInputs     = Dict.empty
+    , nodeOutputs    = Dict.empty
     , queueConsumers = Dict.empty
     }
 
 
--- Wire a node's single input queue: queue → node
+-- Wire one input queue to a node (appends; a node may have multiple input queues).
 addInputEdge : { from : QueueID, to : NodeID } -> Topology -> Topology
 addInputEdge { from, to } topo =
     let
@@ -39,8 +40,10 @@ addInputEdge { from, to } topo =
         (QueueID qid) = from
     in
     { topo
-        | nodeInput =
-            Dict.insert nid from topo.nodeInput
+        | nodeInputs =
+            Dict.update nid
+                (Just << (++) [ from ] << Maybe.withDefault [])
+                topo.nodeInputs
         , queueConsumers =
             Dict.update qid
                 (Just << (::) to << Maybe.withDefault [])
@@ -62,15 +65,22 @@ addOutputEdge { from, to } topo =
     }
 
 
--- Convenience: add both directions at once for a queue that sits between two nodes
+-- Convenience: add an input edge (same as addInputEdge).
 addEdge : { from : QueueID, to : NodeID } -> Topology -> Topology
 addEdge =
     addInputEdge
 
 
+-- All input queues for a node, in the order they were wired.
+nodeInputs : NodeID -> Topology -> List QueueID
+nodeInputs (NodeID nid) topo =
+    Dict.get nid topo.nodeInputs |> Maybe.withDefault []
+
+
+-- First input queue (backwards-compat helper for nodes expected to have exactly one).
 nodeInput : NodeID -> Topology -> Maybe QueueID
-nodeInput (NodeID nid) topo =
-    Dict.get nid topo.nodeInput
+nodeInput nid topo =
+    List.head (nodeInputs nid topo)
 
 
 nodeOutputs : NodeID -> Topology -> List QueueID

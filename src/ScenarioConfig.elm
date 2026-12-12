@@ -7,6 +7,7 @@ module ScenarioConfig exposing
     , EdgeSpec
     , LockSpec
     , ScheduledEventSpec
+    , ScheduledEventKind(..)
     , decode
     , toTopologyAndState
     )
@@ -59,9 +60,8 @@ type alias NodeSpec =
 
 type NodeSpecKind
     = SourceSpec
-        { arrivalRate          : Float
-        , priority             : Priority
-        , highPriorityFraction : Float
+        { arrivalRate     : Float
+        , priorityWeights : List ( Priority, Float )  -- (priority, relative weight); normalised at sample time
         }
     | WorkerSpec
         { serviceTime : ServiceTime
@@ -103,12 +103,18 @@ type alias LockSpec =
     }
 
 
+type ScheduledEventKind
+    = InterruptEvent   -- fires InterruptStarted + InterruptEnded (requires duration)
+
+
 type alias ScheduledEventSpec =
-    { at       : Int
-    , kind     : String
-    , nodeId   : Maybe Int
-    , duration : Maybe Int
-    , label    : Maybe String
+    { at         : Int
+    , kind       : ScheduledEventKind
+    , duration   : Int    -- required: ticks the interrupt lasts
+    , graceful   : Bool   -- if True, wait for workers to finish current job before halting
+    , label      : Maybe String
+    , stochastic : Bool   -- if True: 'at' = mean interval, 'duration' = mean duration; seed-driven recurring meetings
+    , grip       : Float  -- stochastic only: 0 = clean halt, 1 = progressive strangle (work keeps deferring the meeting)
     }
 
 
@@ -161,13 +167,27 @@ nodeKindDecoder : String -> Decoder NodeSpecKind
 nodeKindDecoder kind =
     case kind of
         "source" ->
-            D.map3
-                (\ar prio hpf ->
-                    SourceSpec { arrivalRate = ar, priority = prio, highPriorityFraction = hpf }
-                )
-                (D.oneOf [ D.field "arrivalRate" D.float, D.succeed 0.3 ])
-                (D.oneOf [ D.field "priority" priorityDecoder, D.succeed Normal ])
-                (D.oneOf [ D.field "highPriorityFraction" D.float, D.succeed 0.0 ])
+            -- Support both the new priorityWeights list and the legacy
+            -- (priority + highPriorityFraction) pair for backwards compatibility.
+            D.oneOf
+                [ D.map2
+                    (\ar ws -> SourceSpec { arrivalRate = ar, priorityWeights = ws })
+                    (D.oneOf [ D.field "arrivalRate" D.float, D.succeed 0.3 ])
+                    (D.field "priorityWeights" (D.list priorityWeightDecoder))
+                , D.map3
+                    (\ar prio hpf ->
+                        SourceSpec
+                            { arrivalRate     = ar
+                            , priorityWeights =
+                                [ ( prio, 1.0 - hpf )
+                                , ( High, hpf )
+                                ]
+                            }
+                    )
+                    (D.oneOf [ D.field "arrivalRate" D.float, D.succeed 0.3 ])
+                    (D.oneOf [ D.field "priority" priorityDecoder, D.succeed Normal ])
+                    (D.oneOf [ D.field "highPriorityFraction" D.float, D.succeed 0.0 ])
+                ]
 
         "worker" ->
             D.map3
@@ -186,9 +206,6 @@ nodeKindDecoder kind =
 
         "sink" ->
             D.succeed SinkSpec
-
-        "boss" ->
-            D.succeed InterruptSpec
 
         "interrupt" ->
             D.succeed InterruptSpec
@@ -245,12 +262,23 @@ lockDecoder =
 
 scheduledEventDecoder : Decoder ScheduledEventSpec
 scheduledEventDecoder =
-    D.map5 ScheduledEventSpec
-        (D.field "at"   D.int)
-        (D.field "kind" D.string)
-        (D.oneOf [ D.field "nodeId"   (D.map Just D.int),    D.succeed Nothing ])
-        (D.oneOf [ D.field "duration" (D.map Just D.int),    D.succeed Nothing ])
-        (D.oneOf [ D.field "label"    (D.map Just D.string), D.succeed Nothing ])
+    D.field "kind" D.string
+        |> D.andThen
+            (\k ->
+                case k of
+                    "interrupt" ->
+                        D.map6
+                            (\at dur graceful lbl stoch grip -> { at = at, kind = InterruptEvent, duration = dur, graceful = graceful, label = lbl, stochastic = stoch, grip = grip })
+                            (D.field "at" D.int)
+                            (D.oneOf [ D.field "duration" D.int, D.succeed 20 ])
+                            (D.oneOf [ D.field "graceful" D.bool, D.succeed False ])
+                            (D.oneOf [ D.field "label" (D.map Just D.string), D.succeed Nothing ])
+                            (D.oneOf [ D.field "stochastic" D.bool, D.succeed False ])
+                            (D.oneOf [ D.field "grip" D.float, D.succeed 0.0 ])
+
+                    _ ->
+                        D.fail ("Unknown scheduled event kind: " ++ k)
+            )
 
 
 serviceTimeDecoder : Decoder ServiceTime
@@ -283,6 +311,13 @@ serviceTimeDecoder =
                     _ ->
                         D.fail ("Unknown service time kind: " ++ k)
             )
+
+
+priorityWeightDecoder : Decoder ( Priority, Float )
+priorityWeightDecoder =
+    D.map2 Tuple.pair
+        (D.field "priority" priorityDecoder)
+        (D.field "weight"   D.float)
 
 
 priorityDecoder : Decoder Priority
@@ -416,7 +451,7 @@ toTopologyAndState cfg =
                     case sourceNodeId of
                         Just nid ->
                             SimState.scheduleEvent
-                                (Event.event (EventTime 0) (JobArrived (NodeID nid) firstJobId))
+                                (Event.event (EventTime 0.0) (JobArrived (NodeID nid) firstJobId))
                                 s3
 
                         Nothing ->
@@ -426,20 +461,29 @@ toTopologyAndState cfg =
                     List.foldl
                         (\spec state ->
                             case spec.kind of
-                                "boss-meeting" ->
-                                    case spec.duration of
-                                        Just dur ->
-                                            state
-                                                |> SimState.scheduleEvent
-                                                    (Event.event (EventTime spec.at) InterruptStarted)
-                                                |> SimState.scheduleEvent
-                                                    (Event.event (EventTime (spec.at + dur)) InterruptEnded)
-
-                                        Nothing ->
-                                            state
-
-                                _ ->
-                                    state
+                                InterruptEvent ->
+                                    if spec.stochastic then
+                                        -- Stochastic: 'at' = mean interval, 'duration' = mean duration.
+                                        -- Store the params and bootstrap the recurring loop at t=0;
+                                        -- the engine samples seed-driven exponential gaps/durations.
+                                        { state
+                                            | stochasticMeeting =
+                                                Just { meanInterval = toFloat spec.at, meanDuration = toFloat spec.duration, grip = spec.grip }
+                                        }
+                                            |> SimState.scheduleEvent
+                                                (Event.event (EventTime 0.0) MeetingEnd)
+                                    else if spec.graceful then
+                                        -- Graceful: single event; engine fires InterruptStarted
+                                        -- dynamically once all workers have finished.
+                                        state
+                                            |> SimState.scheduleEvent
+                                                (Event.event (EventTime (toFloat spec.at)) (InterruptPending spec.duration))
+                                    else
+                                        state
+                                            |> SimState.scheduleEvent
+                                                (Event.event (EventTime (toFloat spec.at)) InterruptStarted)
+                                            |> SimState.scheduleEvent
+                                                (Event.event (EventTime (toFloat (spec.at + spec.duration))) InterruptEnded)
                         )
                         s4
                         cfg.scheduledEvents
@@ -453,10 +497,9 @@ nodeSpecToData spec =
         SourceSpec c ->
             Ok
                 (makeSource spec.label
-                    { arrivalRate          = c.arrivalRate
-                    , jobPriority          = c.priority
-                    , highPriorityFraction = c.highPriorityFraction
-                    , jobLabel             = spec.label
+                    { arrivalRate     = c.arrivalRate
+                    , priorityWeights = c.priorityWeights
+                    , jobLabel        = spec.label
                     }
                 )
 
@@ -467,6 +510,7 @@ nodeSpecToData spec =
                     , preemptive  = c.preemptive
                     , signoff     = Maybe.map LockID c.signoff
                     , halted      = False
+                    , pendingHalt = False
                     }
                 )
 
