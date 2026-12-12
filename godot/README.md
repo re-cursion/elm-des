@@ -10,8 +10,10 @@ elm-des (Elm) --run log JSON--> godot/ (replay) --> renders/*.avi
 
 ## Status
 
-First draft, **written without Godot installed and never run**. Expect small fixes on
-first launch (GDScript typos, camera framing, label sizes). Requires Godot 4.3+.
+Runs on Godot 4.7 (needs 4.3+). Procedural Tycho-style station interior, Expanse-flavoured
+ships (swappable via `assets/models/<slot>.glb`), suited crews boarding ships and walking to
+the all-hands hall. Camera modes: C or 1-5 (overview, cinematic, hall, chase ship, crew FPV);
+`--cam=N` selects one at start.
 
 Implemented: loader (`scripts/run_log.gd`), procedural scene from the embedded scenario
 (nodes as blocks, queues as pads, ships as prisms by priority/size), event replay,
@@ -26,7 +28,7 @@ themed models, thruster effects, smoother ship paths.
 ```bash
 # interactive (open the project once in the Godot editor first so it imports)
 godot --path godot -- --log=../fixtures/dockyard-allhands-seed1.runlog.json --speed=10
-# keys: Space pause, Up/Down speed x2 / x0.5, R restart
+# keys: Space pause, Up/Down speed x2 / x0.5, R restart, C/1-5 camera
 
 # record a clip
 godot --path godot --write-movie renders/allhands.avi --fixed-fps 30 \

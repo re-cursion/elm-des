@@ -30,6 +30,11 @@ var cam_target := Vector3.ZERO
 var cam_dist := 40.0
 var cam_angle := 0.0
 var orbit := false
+var cam_mode := 0   # 0 overview, 1 cinematic, 2 hall, 3 chase ship, 4 crew FPV
+const CAM_NAMES := ["overview", "cinematic", "hall", "chase", "crew FPV"]
+var chase_job := -1
+var cam_center := Vector3.ZERO
+var cam_extent := Vector3.ONE
 var quality := "low"   # low | high  (high enables SSAO + soft shadows)
 var drum: Node3D
 var hall_pos := Vector3.ZERO
@@ -58,6 +63,8 @@ func _ready() -> void:
 			speed = float(arg.substr(8))
 		elif arg.begins_with("--quality="):
 			quality = arg.substr(10)
+		elif arg.begins_with("--cam="):
+			cam_mode = int(arg.substr(6))
 		elif arg == "--orbit":
 			orbit = true
 		elif arg == "--quit-at-end":
@@ -78,7 +85,7 @@ func _process(delta: float) -> void:
 		drum.rotate_x(delta * 0.02)
 	if orbit and cam != null:
 		cam_angle += delta * 0.08
-		_place_camera()
+	_place_camera(delta)
 	var ts := clampf(speed / 10.0, 1.0, 4.0)
 	for g in get_tree().get_nodes_in_group("crew"):
 		g.time_scale = ts
@@ -342,15 +349,61 @@ func _build_camera(center: Vector3, extent: Vector3) -> void:
 	cam.far = 3000.0
 	add_child(cam)
 	cam_target = center
+	cam_center = center
+	cam_extent = extent
 	cam_dist = maxf(maxf(extent.x * 1.05, extent.z * 2.3), 34.0)
 	cam_angle = 0.0
-	_place_camera()
+	_place_camera(1.0)
 
 
-func _place_camera() -> void:
-	var dir := Vector3(sin(cam_angle) * 0.3, 0.62, cos(cam_angle) * 0.8).normalized()
-	cam.position = cam_target + dir * cam_dist
-	cam.look_at(cam_target + Vector3(0, 0.5, 0), Vector3.UP)
+## Desired camera pose per mode; eased towards so mode switches glide.
+func _place_camera(delta: float) -> void:
+	var pos: Vector3
+	var look: Vector3
+	var fov := 36.0
+	match cam_mode:
+		1:  # cinematic: low and wide, drifting along the dock line
+			var sway := sin(Time.get_ticks_msec() * 0.00006) * cam_extent.x * 0.35
+			pos = cam_center + Vector3(sway, 3.2, cam_extent.z * 0.5 + 15.0)
+			look = cam_center + Vector3(sway * 0.5, 1.4, 0.0)
+			fov = 48.0
+		2:  # hall: inside looking at the assembly crowd
+			pos = hall_pos + Vector3(3.6, 3.0, 5.2)
+			look = hall_pos + Vector3(0, 0.9, -0.5)
+			fov = 55.0
+		3:  # chase: follow a ship (latest arrival, else first)
+			var j: Node3D = job_vis.get(chase_job)
+			if j == null and not job_vis.is_empty():
+				chase_job = job_vis.keys()[0]
+				j = job_vis[chase_job]
+			if j != null:
+				pos = j.position + Vector3(-3.5, 2.2, 4.8)
+				look = j.position + Vector3(1.0, 0.2, 0)
+			else:
+				pos = cam.position
+				look = cam_center
+			fov = 55.0
+		4:  # crew FPV: eyes of the first mechanic
+			var ws := run_log.worker_ids()
+			ws.sort()
+			var m: Node3D = crew[ws[0]][0] if not ws.is_empty() else null
+			if m != null:
+				var fwd := Vector3(cos(m.rotation.y), 0, -sin(m.rotation.y))
+				pos = m.position + Vector3(0, 1.0, 0) + fwd * 0.1
+				look = pos + fwd * 4.0 + Vector3(0, -0.1, 0)
+			else:
+				pos = cam.position
+				look = cam_center
+			fov = 75.0
+		_:  # overview
+			var dir := Vector3(sin(cam_angle) * 0.3, 0.62, cos(cam_angle) * 0.8).normalized()
+			pos = cam_center + dir * cam_dist
+			look = cam_center + Vector3(0, 0.5, 0)
+	var k := minf(1.0, delta * 3.0) if cam_mode != 4 else minf(1.0, delta * 8.0)
+	cam.position = cam.position.lerp(pos, k)
+	cam_target = cam_target.lerp(look, k)
+	cam.fov = lerpf(cam.fov, fov, k)
+	cam.look_at(cam_target, Vector3.UP)
 
 
 func _build_hud() -> void:
@@ -358,7 +411,7 @@ func _build_hud() -> void:
 	add_child(layer)
 	hud = Label.new()
 	hud.position = Vector2(16, 12)
-	hud.size = Vector2(900, 120)
+	hud.size = Vector2(900, 150)
 	hud.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 	hud.add_theme_font_size_override("font_size", 22)
 	hud.add_theme_constant_override("outline_size", 6)
@@ -373,9 +426,9 @@ func _update_hud() -> void:
 		phase = "ALL-HANDS: gathering %d/%d" % [halted.size(), workers] if halted.size() < workers else "ALL-HANDS: in meeting"
 	elif halted.size() > 0:
 		phase = "halted (%d/%d)" % [halted.size(), workers]
-	hud.text = "%s\nt = %.0f / %.0f   completed: %d   x%.1f%s\n%s" % [
+	hud.text = "%s\nt = %.0f / %.0f   completed: %d   x%.1f%s\n%s\ncamera [C/1-5]: %s" % [
 		run_log.title, sim_t, run_log.duration, completed, speed,
-		"  [paused]" if paused else "", phase]
+		"  [paused]" if paused else "", phase, CAM_NAMES[cam_mode]]
 
 
 # ── Event application ────────────────────────────────────────────────────────

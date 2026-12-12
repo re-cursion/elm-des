@@ -160,9 +160,26 @@ static func hall() -> Dictionary:
 	var dark := Prim.mat(Color(0.1, 0.11, 0.13), 0.8, 0.5)
 	var status := Prim.glow(HALL_IDLE, 1.2)
 	Prim.box(root, Vector3(HALL_W, WALK_Y, HALL_D), Vector3(0, WALK_Y * 0.5, 0), steel)
-	# back + west walls
-	Prim.box(root, Vector3(HALL_W, 2.6, 0.2), Vector3(0, 1.6, -HALL_D * 0.5), steel)
-	Prim.box(root, Vector3(0.2, 2.6, HALL_D), Vector3(-HALL_W * 0.5, 1.6, 0), steel)
+	# octagon-style shell: solid back panel, glazed chamfered corners and west side
+	var glass := Prim.glow(Color(0.25, 0.6, 0.9), 0.5)
+	glass.albedo_color.a = 0.22
+	glass.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	var ch := 1.3   # chamfer size
+	Prim.box(root, Vector3(HALL_W - 2.0 * ch, 2.6, 0.2), Vector3(0, 1.6, -HALL_D * 0.5), steel)
+	Prim.box(root, Vector3(0.2, 2.6, HALL_D - 2.0 * ch), Vector3(-HALL_W * 0.5, 1.6, 0), steel)
+	var diag := sqrt(2.0) * ch
+	for sx in [-1.0, 1.0]:
+		var c := Vector3(sx * (HALL_W * 0.5 - ch * 0.5), 1.6, -HALL_D * 0.5 + ch * 0.5)
+		var rot := Vector3(0, 45.0 * sx, 0)
+		Prim.box(root, Vector3(diag, 2.6, 0.06), c, glass, rot)
+		for e in [-0.5, 0.5]:
+			Prim.box(root, Vector3(0.07, 2.6, 0.1), c + Vector3(0, 0, 0) + Vector3(cos(deg_to_rad(45.0 * sx)), 0, -sin(deg_to_rad(45.0 * sx))) * e * diag, dark)
+	# glazed front-west corner
+	var fc := Vector3(-HALL_W * 0.5 + ch * 0.5, 1.6, HALL_D * 0.5 - ch * 0.5)
+	Prim.box(root, Vector3(diag, 2.6, 0.06), fc, glass, Vector3(0, -45.0, 0))
+	Prim.box(root, Vector3(0.1, 2.6, 0.1), Vector3(-HALL_W * 0.5, 1.6, HALL_D * 0.5 - ch), dark)
+	# window band across the solid walls
+	Prim.box(root, Vector3(HALL_W - 2.0 * ch, 0.35, 0.22), Vector3(0, 2.2, -HALL_D * 0.5), Prim.glow(Color(0.2, 0.6, 1.0), 0.8))
 	# roof frame (rafters only, so the camera can see inside)
 	for i in 5:
 		var x := -HALL_W * 0.5 + i * (HALL_W / 4.0)
