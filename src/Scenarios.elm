@@ -3,6 +3,7 @@ module Scenarios exposing
     , twoParallel
     , threePipeline
     , belterShipyard
+    , dockyardAllHands
     , supermarket
     , softwareTeam
     , emergencyDept
@@ -216,6 +217,20 @@ belterShipyard =
     { "at": 500, "kind": "interrupt", "duration": 25, "label": "Safety Briefing" }
   ]
 }"""
+
+
+-- Tycho Station with random all-hands meetings (variance showcase).
+-- Same dockyard as belterShipyard, but the bosmang calls a meeting at random
+-- (mean every 500 ticks, mean length 20).  Every worker must arrive before the
+-- meeting starts, so a call stops the whole crew at once — the synchronised
+-- stoppage that makes daily throughput vary (see docs / PLAN.md).
+dockyardAllHands : String
+dockyardAllHands =
+    belterShipyard
+        |> String.replace "\"id\": \"belter-shipyard\"" "\"id\": \"dockyard-allhands\""
+        |> String.replace
+            "{ \"at\": 200, \"kind\": \"interrupt\", \"duration\": 35, \"label\": \"Bosmang All-Hands\" },\n    { \"at\": 500, \"kind\": \"interrupt\", \"duration\": 25, \"label\": \"Safety Briefing\" }"
+            "{ \"at\": 500, \"kind\": \"interrupt\", \"duration\": 20, \"stochastic\": true, \"grip\": 0.5, \"label\": \"Bosmang All-Hands\" }"
 
 
 -- Supermarket checkout.

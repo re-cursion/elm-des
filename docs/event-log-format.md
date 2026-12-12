@@ -35,8 +35,9 @@ referenced, so a log stays valid when the scenario file changes. Renderers use
 `nodes[].kind`, `label`, positions and `edges` to build the scene, and `jobTypes`
 to pick ship models by `priority` / `label` / `size`.
 
-Stochastic meeting settings, when used, are included as
-`"meetings": { "meanInterval": 500, "meanDuration": 5, "grip": 0.0 }`.
+Meeting settings are part of this JSON (`scheduledEvents` with `"stochastic": true`).
+The embedded `meta.seed` is the scenario's default; the seed actually used is `run.seed`.
+A stochastic run logs a `meeting-end` at t = 0 that only bootstraps the first interval.
 
 ## `jobs`
 
@@ -70,7 +71,7 @@ Common fields: `t` (number, simulated time), `type` (string). IDs are integers
 | `signoff-complete` | `node`, `lock`, `job` | Approval done. |
 | `interrupt-started` / `interrupt-ended` | – | Fixed-time halt of all workers. |
 | `interrupt-pending` | `duration` | Graceful interrupt requested; workers halt when free. |
-| `meeting-start` | `duration` | Stochastic all-hands begins gathering; `duration` = sampled length. |
+| `meeting-start` | – | Stochastic all-hands begins gathering. Its length is `meeting-end.t − t` of the last `worker-halted`/start (the engine samples it internally and does not log it). |
 | `meeting-end` | – | All workers resume. |
 | `worker-halted` | `node` | Worker enters a meeting or interrupt (arrives at the meeting point). |
 | `worker-resumed` | `node` | Worker leaves it. |
