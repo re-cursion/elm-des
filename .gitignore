@@ -4,3 +4,7 @@
 /demo.html
 /.claude
 /.zed
+
+# copyrighted reference images (never commit)
+/*.webp
+/reference/

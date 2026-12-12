@@ -25,12 +25,12 @@ themed models, thruster effects, smoother ship paths.
 
 ```bash
 # interactive (open the project once in the Godot editor first so it imports)
-godot --path godot -- --log=../fixtures/dockyard-allhands-seed3.runlog.json --speed=10
+godot --path godot -- --log=../fixtures/dockyard-allhands-seed1.runlog.json --speed=10
 # keys: Space pause, Up/Down speed x2 / x0.5, R restart
 
 # record a clip
 godot --path godot --write-movie renders/allhands.avi --fixed-fps 30 \
-      -- --log=../fixtures/dockyard-allhands-seed3.runlog.json --speed=12 --quit-at-end
+      -- --log=../fixtures/dockyard-allhands-seed1.runlog.json --speed=12 --quit-at-end
 ```
 
 Make a log: `node tools/export-runlog.js dockyard-allhands <seed> <duration> out.runlog.json`

@@ -228,9 +228,16 @@ dockyardAllHands : String
 dockyardAllHands =
     belterShipyard
         |> String.replace "\"id\": \"belter-shipyard\"" "\"id\": \"dockyard-allhands\""
+        -- Time scaled x5 (slower, fewer ships, same utilisation): arrivals 0.45 -> 0.09,
+        -- log-normal mu + ln 5 (= 1.609), dispatch 2 -> 10 ticks.
+        |> String.replace "\"arrivalRate\": 0.45" "\"arrivalRate\": 0.09"
+        |> String.replace "\"mu\": 2.6, \"sigma\": 0.6" "\"mu\": 4.2, \"sigma\": 0.6"
+        |> String.replace "\"mu\": 1.8, \"sigma\": 0.5" "\"mu\": 3.4, \"sigma\": 0.5"
+        |> String.replace "\"mu\": 1.0, \"sigma\": 0.3" "\"mu\": 2.6, \"sigma\": 0.3"
+        |> String.replace "\"ticks\": 2" "\"ticks\": 10"
         |> String.replace
             "{ \"at\": 200, \"kind\": \"interrupt\", \"duration\": 35, \"label\": \"Bosmang All-Hands\" },\n    { \"at\": 500, \"kind\": \"interrupt\", \"duration\": 25, \"label\": \"Safety Briefing\" }"
-            "{ \"at\": 500, \"kind\": \"interrupt\", \"duration\": 20, \"stochastic\": true, \"grip\": 0.5, \"label\": \"Bosmang All-Hands\" }"
+            "{ \"at\": 2500, \"kind\": \"interrupt\", \"duration\": 100, \"stochastic\": true, \"grip\": 0.5, \"label\": \"Bosmang All-Hands\" }"
 
 
 -- Supermarket checkout.
