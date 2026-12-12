@@ -187,12 +187,14 @@ func _build_scene() -> void:
 		queue_pos[id] = p
 		queue_jobs[id] = []
 		queue_cap[id] = int(q.get("capacity", 4))
-		var strip_len := 2.6 if queue_cap[id] <= 2 else 1.4 + 0.65 * mini(queue_cap[id], 8) / 2.0
+		var qg := _queue_grid(queue_cap[id])
+		var strip_len := 2.6 if queue_cap[id] <= 2 else qg.x * SLOT_X + 0.4
+		var strip_w := 2.0 if queue_cap[id] <= 2 else qg.y * SLOT_Z + 0.4
 		queue_len[id] = strip_len
-		var strip := StationFactory.queue_strip(strip_len, 2.2 if queue_cap[id] > 2 else 2.0)
+		var strip := StationFactory.queue_strip(strip_len, strip_w)
 		strip.position = p
 		add_child(strip)
-		_add_label(String(q.get("label", "")), p + Vector3(0, 0.7, 1.5), 0.7)
+		_add_label(String(q.get("label", "")), p + Vector3(0, 0.7, strip_w * 0.5 + 0.5), 0.7)
 	_build_crew(minp, maxp)
 	_build_backdrop(center, minp, extent)
 	_build_camera(center, extent)
@@ -257,7 +259,10 @@ func _crew_board(w: int) -> void:
 	for i in members.size():
 		var m: CrewMember = members[i]
 		m.visible = true
-		m.go([info["foot"], info["hatch"]], 0.15 * i, func() -> void: m.visible = false)
+		var route: Array = [info["foot"], info["hatch"]]
+		if _in_hall_zone(m.position):   # still back at the hall: walk the whole way
+			route = [_hall_door(), _junction()] + route
+		m.go(route, 0.15 * i, func() -> void: m.visible = false)
 
 
 func _crew_unboard(w: int) -> void:
@@ -419,11 +424,25 @@ func _build_hud() -> void:
 	layer.add_child(hud)
 
 
+func _in_hall_zone(p: Vector3) -> bool:
+	return p.x < conc_x - 4.2 and absf(p.z - walk_z) < 1.5
+
+
+func _crews_away() -> int:
+	var n := 0
+	for g in get_tree().get_nodes_in_group("crew"):
+		if g.visible and _in_hall_zone(g.position):
+			n += 1
+	return n
+
+
 func _update_hud() -> void:
 	var workers := run_log.worker_ids().size()
 	var phase := "working"
 	if meeting_active:
 		phase = "ALL-HANDS: gathering %d/%d" % [halted.size(), workers] if halted.size() < workers else "ALL-HANDS: in meeting"
+	elif _crews_away() > 0:
+		phase = "crews walking back to the docks (%d)" % _crews_away()
 	elif halted.size() > 0:
 		phase = "halted (%d/%d)" % [halted.size(), workers]
 	hud.text = "%s\nt = %.0f / %.0f   completed: %d   x%.1f%s\n%s\ncamera [C/1-5]: %s" % [
@@ -534,35 +553,71 @@ func _depart(job_id: int, far: Vector3) -> void:
 
 
 func _on_enqueued(queue_id: int, job_id: int) -> void:
+	# Slot-based parking: a ship keeps its slot until it leaves, so nobody shuffles.
 	var list: Array = queue_jobs[queue_id]
-	list.append(job_id)
+	var slot := list.find(-1)
+	if slot < 0:
+		list.append(job_id)
+	else:
+		list[slot] = job_id
 	_layout_queue(queue_id)
 
 
 func _on_dequeued(queue_id: int, _node_id: int, job_id: int) -> void:
-	var list: Array = queue_jobs[queue_id]
-	list.erase(job_id)
-	_layout_queue(queue_id)
+	_free_slot(queue_id, job_id)
 
 
 func _on_dropped(queue_id: int, job_id: int) -> void:
-	var list: Array = queue_jobs[queue_id]
-	list.erase(job_id)
-	_layout_queue(queue_id)
+	_free_slot(queue_id, job_id)
 	_remove_job_later(job_id)
+
+
+func _free_slot(queue_id: int, job_id: int) -> void:
+	var list: Array = queue_jobs[queue_id]
+	var i := list.find(job_id)
+	if i >= 0:
+		list[i] = -1
+
+
+const SLOT_X := 3.9   # parking slot size for waiting ships (ships are ~3.5 long)
+const SLOT_Z := 2.0
+
+
+func _queue_grid(cap: int) -> Vector2i:
+	var rows := mini(cap, 4)
+	return Vector2i(int(ceil(float(cap) / rows)), rows)   # (cols, rows)
 
 
 func _layout_queue(queue_id: int) -> void:
 	var list: Array = queue_jobs[queue_id]
 	var base: Vector3 = queue_pos[queue_id]
 	var cap: int = queue_cap[queue_id]
-	var length: float = queue_len[queue_id]
+	var g := _queue_grid(cap)
 	for i in list.size():
+		if list[i] < 0:
+			continue
 		var off := Vector3.ZERO
 		if cap > 2:
-			var col := i / 2
-			off = Vector3(-length * 0.5 + 0.9 + col * 1.2, 0, (float(i % 2) - 0.5) * 1.0)
+			var j := mini(i, cap - 1)
+			# front of the queue sits nearest the exit (east), rows filled in turn
+			var col := j / g.y
+			var row := j % g.y
+			off = Vector3((g.x * 0.5 - 0.5 - col) * SLOT_X, 0, (row - (g.y - 1) * 0.5) * SLOT_Z)
 		_move_job(list[i], base + off + Vector3(0, 0.45, 0))
+		if cap > 2:
+			_turn_job(list[i], 0.0)   # park nose-east, tidy rows
+
+
+func _turn_job(job_id: int, want: float) -> void:
+	var j: Node3D = job_vis.get(job_id)
+	if j == null:
+		return
+	var from_a: float = job_heading.get(job_id, 0.0)
+	job_heading[job_id] = want
+	if absf(angle_difference(from_a, want)) < 0.01:
+		return
+	var rt := create_tween()
+	rt.tween_method(func(a: float) -> void: j.rotation.y = lerp_angle(from_a, want, a), 0.0, 1.0, 0.5)
 
 
 func _remove_job_later(job_id: int) -> void:

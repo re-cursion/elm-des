@@ -231,9 +231,14 @@ dockyardAllHands =
         -- Time scaled x5 (slower, fewer ships, same utilisation): arrivals 0.45 -> 0.09,
         -- log-normal mu + ln 5 (= 1.609), dispatch 2 -> 10 ticks.
         |> String.replace "\"arrivalRate\": 0.45" "\"arrivalRate\": 0.09"
-        |> String.replace "\"mu\": 2.6, \"sigma\": 0.6" "\"mu\": 4.2, \"sigma\": 0.6"
-        |> String.replace "\"mu\": 1.8, \"sigma\": 0.5" "\"mu\": 3.4, \"sigma\": 0.5"
-        |> String.replace "\"mu\": 1.0, \"sigma\": 0.3" "\"mu\": 2.6, \"sigma\": 0.3"
+        -- Three identical docks (one class): same service time, same preemption, same size.
+        |> String.replace "\"mu\": 2.6, \"sigma\": 0.6" "\"mu\": 3.2, \"sigma\": 0.5"
+        |> String.replace "\"mu\": 1.8, \"sigma\": 0.5" "\"mu\": 3.2, \"sigma\": 0.5"
+        |> String.replace "\"mu\": 1.0, \"sigma\": 0.3" "\"mu\": 3.2, \"sigma\": 0.5"
+        |> String.replace "Dock A — Light Craft\", \"x\": 560, \"y\": 60, \"h\": 0.9" "Dock A\", \"x\": 560, \"y\": 60, \"h\": 1.3"
+        |> String.replace "Dock B — Freighter" "Dock B"
+        |> String.replace "Dock C — Heavy Refit\", \"x\": 560, \"y\": 280, \"h\": 1.8" "Dock C\", \"x\": 560, \"y\": 280, \"h\": 1.3"
+        |> String.replace "\"preemptive\": false" "\"preemptive\": true"
         |> String.replace "\"ticks\": 2" "\"ticks\": 10"
         |> String.replace
             "{ \"at\": 200, \"kind\": \"interrupt\", \"duration\": 35, \"label\": \"Bosmang All-Hands\" },\n    { \"at\": 500, \"kind\": \"interrupt\", \"duration\": 25, \"label\": \"Safety Briefing\" }"
