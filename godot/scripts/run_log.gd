@@ -9,6 +9,7 @@ var duration: float = 0.0
 var nodes: Dictionary = {}    # int id -> node dict from the scenario
 var queues: Dictionary = {}   # int id -> queue dict
 var jobs: Dictionary = {}     # int id -> {priority, label, size, arrivedAt}
+var edges: Array = []         # scenario edges: {"from": "node:1", "to": "queue:1"}
 var summary: Dictionary = {}
 var title: String = ""
 
@@ -31,6 +32,7 @@ static func load_file(path: String) -> RunLog:
 	log.summary = parsed.get("summary", {})
 	var scenario: Dictionary = parsed.get("scenario", {})
 	log.title = String(scenario.get("meta", {}).get("title", "elm-des run"))
+	log.edges = scenario.get("edges", [])
 	for n in scenario.get("nodes", []):
 		log.nodes[int(n["id"])] = n
 	for q in scenario.get("queues", []):

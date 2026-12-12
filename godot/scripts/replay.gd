@@ -24,6 +24,8 @@ var queue_pos := {}        # queue id -> Vector3
 var node_status := {}      # node id -> beacon StandardMaterial3D
 var queue_cap := {}
 var queue_len := {}
+var job_moves := {}
+var job_running := {}
 var job_heading := {}      # job id -> last heading (radians)
 var cam: Camera3D
 var cam_target := Vector3.ZERO
@@ -322,7 +324,7 @@ func _add_node_visual(id: int, n: Dictionary, p: Vector3) -> void:
 		"sink":
 			built = StationFactory.gate(Color(0.3, 0.9, 0.5))
 		"dispatcher":
-			built = StationFactory.tower(h)
+			return   # routing is invisible
 		"interrupt":
 			built = StationFactory.hall()
 		_:
@@ -461,6 +463,8 @@ func _apply(e: Dictionary) -> void:
 		"job-dequeued":
 			_on_dequeued(int(e["queue"]), int(e["node"]), int(e["job"]))
 		"service-started":
+			if String(run_log.nodes.get(int(e["node"]), {}).get("kind", "")) != "worker":
+				return
 			busy[int(e["node"])] = true
 			_crew_board(int(e["node"]))
 			_move_job(int(e["job"]), _berth_spot(int(e["node"])))
@@ -505,20 +509,55 @@ func _ensure_job(job_id: int, at: Vector3) -> Node3D:
 	return ship
 
 
-func _move_job(job_id: int, target: Vector3) -> void:
+## Queue a move for a ship.  Moves run one after another (a short dock visit is really
+## flown before the ship leaves) and are speed-scaled; at most 3 stay pending.
+## `final_yaw` (radians, NAN = keep the travel heading) settles the ship; `free_at_end`
+## makes it fly on to `far` and disappear.
+func _move_job(job_id: int, target: Vector3, final_yaw: float = NAN, free_at_end: bool = false,
+		far: Vector3 = Vector3.ZERO) -> void:
 	var j := _ensure_job(job_id, target)
-	var delta := target - j.position
-	var dist := delta.length()
-	if dist < 0.01:
-		return
-	if Vector2(delta.x, delta.z).length() > 0.3:
-		var want := atan2(-delta.z, delta.x)
-		var from_a: float = job_heading[job_id]
-		job_heading[job_id] = want
-		var rt := create_tween()
-		rt.tween_method(func(a: float) -> void: j.rotation.y = lerp_angle(from_a, want, a), 0.0, 1.0, 0.3)
-	var t := create_tween()
-	t.tween_property(j, "position", target, clampf(dist / 9.0, 0.25, 1.4)).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+	var moves: Array = job_moves.get(job_id, [])
+	moves.append({"target": target, "yaw": final_yaw, "free": free_at_end, "far": far})
+	while moves.size() > 3:
+		moves.remove_at(0)
+	job_moves[job_id] = moves
+	if not job_running.get(job_id, false):
+		job_running[job_id] = true
+		_run_moves(job_id, j)
+
+
+func _run_moves(job_id: int, j: Node3D) -> void:
+	var moves: Array = job_moves[job_id]
+	while not moves.is_empty():
+		if not is_instance_valid(j):
+			break
+		var m: Dictionary = moves.pop_front()
+		var ts := clampf(speed / 10.0, 1.0, 4.0)
+		var target: Vector3 = m["target"]
+		var d := target - j.position
+		var tw := create_tween()
+		var from_a: float = j.rotation.y
+		var want := from_a
+		if Vector2(d.x, d.z).length() > 0.3:
+			want = atan2(-d.z, d.x)
+		tw.tween_method(_yaw.bind(j, from_a, want), 0.0, 1.0, 0.3 / ts)
+		tw.tween_property(j, "position", target, clampf(d.length() / 9.0, 0.25, 1.4) / ts)\
+			.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+		if not is_nan(float(m["yaw"])):
+			tw.tween_method(_yaw.bind(j, want, float(m["yaw"])), 0.0, 1.0, 0.3 / ts)
+		if m["free"]:
+			tw.tween_property(j, "position", m["far"], 1.2 / ts).set_delay(0.4 / ts)\
+				.set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+		await tw.finished
+		if m["free"] and is_instance_valid(j):
+			j.queue_free()
+			break
+	job_running[job_id] = false
+
+
+func _yaw(a: float, j: Node3D, from_a: float, to_a: float) -> void:
+	if is_instance_valid(j):
+		j.rotation.y = lerp_angle(from_a, to_a, a)
 
 
 func _berth_spot(node_id: int) -> Vector3:
@@ -530,26 +569,10 @@ func _on_job_arrived(node_id: int, job_id: int) -> void:
 	var p := _berth_spot(node_id)
 	if kind == "sink":
 		completed += 1
-		_move_job(job_id, p)
-		_depart(job_id, p + Vector3(9, 1.0, 0))
-	else:
+		_move_job(job_id, p, NAN, true, p + Vector3(9, 1.0, 0))
+		job_vis.erase(job_id)
+	elif kind == "source":
 		_ensure_job(job_id, p)
-		_move_job(job_id, p)
-
-
-func _depart(job_id: int, far: Vector3) -> void:
-	var j: Node3D = job_vis.get(job_id)
-	job_vis.erase(job_id)
-	if j == null:
-		return
-	await get_tree().create_timer(0.5).timeout
-	if not is_instance_valid(j):
-		return
-	var t := create_tween()
-	t.tween_property(j, "position", far, 1.2).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
-	await t.finished
-	if is_instance_valid(j):
-		j.queue_free()
 
 
 func _on_enqueued(queue_id: int, job_id: int) -> void:
@@ -603,21 +626,7 @@ func _layout_queue(queue_id: int) -> void:
 			var col := j / g.y
 			var row := j % g.y
 			off = Vector3((g.x * 0.5 - 0.5 - col) * SLOT_X, 0, (row - (g.y - 1) * 0.5) * SLOT_Z)
-		_move_job(list[i], base + off + Vector3(0, 0.45, 0))
-		if cap > 2:
-			_turn_job(list[i], 0.0)   # park nose-east, tidy rows
-
-
-func _turn_job(job_id: int, want: float) -> void:
-	var j: Node3D = job_vis.get(job_id)
-	if j == null:
-		return
-	var from_a: float = job_heading.get(job_id, 0.0)
-	job_heading[job_id] = want
-	if absf(angle_difference(from_a, want)) < 0.01:
-		return
-	var rt := create_tween()
-	rt.tween_method(func(a: float) -> void: j.rotation.y = lerp_angle(from_a, want, a), 0.0, 1.0, 0.5)
+		_move_job(list[i], base + off + Vector3(0, 0.45, 0), 0.0 if cap > 2 else NAN)   # park nose-east
 
 
 func _remove_job_later(job_id: int) -> void:

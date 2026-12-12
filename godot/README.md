@@ -15,6 +15,12 @@ ships (swappable via `assets/models/<slot>.glb`), suited crews boarding ships an
 the all-hands hall. Camera modes: C or 1-5 (overview, cinematic, hall, chase ship, crew FPV);
 `--cam=N` selects one at start.
 
+**Two scenes.** `main.tscn` is the station interior (default). `orbital.tscn` shows the station as
+a drum from outside: docks on the hull, a holding zone and arrival/departure gates far out, crews
+walking on the hull to an assembly module. Run it with
+`godot --path godot res://orbital.tscn -- --log=<file>`; cameras there: overview, docks, hall,
+chase, crew FPV, orbit (C or 1-6).
+
 Implemented: loader (`scripts/run_log.gd`), procedural scene from the embedded scenario
 (nodes as blocks, queues as pads, ships as prisms by priority/size), event replay,
 HUD with time / completed jobs / meeting phase (gathering n/N → in meeting), docks
