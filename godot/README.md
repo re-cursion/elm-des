@@ -1,28 +1,46 @@
 # godot/ — offline 3D replay renderer
 
 A Godot 4 project that **replays an elm-des event log** in 3D (Tycho Station dockyard)
-and records video clips for the presentation. It contains no simulation logic: the Elm
-engine produces the run, Godot only draws it.
+and records video clips. It contains no simulation logic: the Elm engine produces the
+run, Godot only draws it. Format: [`../docs/event-log-format.md`](../docs/event-log-format.md).
 
 ```
-elm-des (Elm)  --event log JSON-->  godot/ (replay)  -->  renders/*.mp4
+elm-des (Elm) --run log JSON--> godot/ (replay) --> renders/*.avi
 ```
 
 ## Status
 
-Placeholder. Not yet created: the Godot project (`project.godot`), the event-log exporter
-in Elm, and the format spec. Planned order:
+First draft, **written without Godot installed and never run**. Expect small fixes on
+first launch (GDScript typos, camera framing, label sizes). Requires Godot 4.3+.
 
-1. Define the event-log JSON format (topology + scene layout + timestamped events).
-2. Add an exporter in Elm and sample logs in `../fixtures/`.
-3. Create the Godot project and a replay scene that reads a log.
-4. Record side-by-side "good day / bad day" clips of the all-hands scenario.
+Implemented: loader (`scripts/run_log.gd`), procedural scene from the embedded scenario
+(nodes as blocks, queues as pads, ships as prisms by priority/size), event replay,
+HUD with time / completed jobs / meeting phase (gathering n/N → in meeting), docks
+turn red while halted and glow green while busy.
+
+Not yet: side-by-side runs (good day vs bad day), crew walking to a briefing room,
+themed models, thruster effects, smoother ship paths.
+
+## Use
+
+```bash
+# interactive (open the project once in the Godot editor first so it imports)
+godot --path godot -- --log=../fixtures/dockyard-allhands-seed3.runlog.json --speed=10
+# keys: Space pause, Up/Down speed x2 / x0.5, R restart
+
+# record a clip
+godot --path godot --write-movie renders/allhands.avi --fixed-fps 30 \
+      -- --log=../fixtures/dockyard-allhands-seed3.runlog.json --speed=12 --quit-at-end
+```
+
+Make a log: `node tools/export-runlog.js dockyard-allhands <seed> <duration> out.runlog.json`
+(from the repo root).
 
 ## Conventions
 
 - Input comes only from event-log JSON; never call back into Elm.
 - Replay is deterministic: the same log gives the same clip.
-- Large binaries (models, textures, renders) are not committed until Git LFS is set up.
+- Large binaries (models, textures, renders) go through Git LFS (`../.gitattributes`).
   `.godot/`, `export/` and `renders/` are ignored.
 - A browser export (if ever needed) goes to `export/web/` and is copied into
   elm-presentation at build time, never committed here.
